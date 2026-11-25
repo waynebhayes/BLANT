@@ -32,6 +32,13 @@ OPTIONS (added BEFORE the blant.exe name)
 	its density stays above the threshold, then try up to N region explorations on it. With no -X it is grown but
 	not explored, and -X 0 turns refinement off entirely. The explorations cost about 25% more time and, on the
 	networks tested, rarely make the biggest community any bigger.
+    -B: after all communities are built, search for the biggest one. The search starts from the whole graph peeled
+	down to the threshold and from the 8 largest communities found, and swaps members for outside nodes until one
+	more node fits. The largest valid, connected community it sees is reported as one more community (communities
+	it mostly covers are then dropped by -o), and communities of equal size are ranked by edge count. It cannot come
+	out smaller than the biggest community found, which is one of its starts. It costs extra builder time.
+	Environment: BLANT_CLUSTERS_TABUSWAP_STARTS sets the number of starts besides the peel (default 8);
+	BLANT_CLUSTERS_TABUSWAP_ITERS (default 1000) sets how many swaps without improvement end each start.
     -sSAMPLE_METHOD: BLANT's sampling method (reasonable choices are MCMC, NBE, EBE, or RES)
     -o OVERLAP: (default 0.5); the maximum allowed fractional overlap between a new cluster and any one previously discovered
 	cluster (though it can overlap by more than this with MULTIPLE previous clusters). If it overlaps more than this with
@@ -88,11 +95,17 @@ DENSITY_LEEWAY=0.95 # factor by which we can _initially_ keep a node in the clus
 SUBFINAL_SORT="-k 2nr -k 5n"
 BLANT_FILES=''
 
-# CORE refinement (region exploration, https://github.com/pieterhv/CORE)
+# CORE refinement (region exploration)
 CORE_REFINE=1 # -X: refine each community after the BFS; -X 0 switches this (and so all refinement) off
 CORE_ITERS=0  # -X: how many region explorations to allow per community, after growing it
 CORE_X_GIVEN=false
 CORE_STALL=5  # -X: give up on a community after this many explorations in a row that do not improve it
+# TabuSwap search (-B): how many of the largest communities to restart from besides the peel 
+# (-1 switches the search off)
+# how many tabu steps without improvement end a start
+TABUSWAP=0
+TABUSWAP_STARTS=${BLANT_CLUSTERS_TABUSWAP_STARTS:-8}
+TABUSWAP_ITERS=${BLANT_CLUSTERS_TABUSWAP_ITERS:-1000}
 
 while echo "X$1" | grep '^X-' >/dev/null; do # first argument is an option
     case "$1" in
@@ -121,6 +134,7 @@ while echo "X$1" | grep '^X-' >/dev/null; do # first argument is an option
     -o) OVERLAP="$2"; shift 2;;
     -o[0-9]*) OVERLAP="`echo $1|sed 's/^-o//'`"; shift 1;;
     -P[0-9]*) EDGE_PREDICT="`echo $1|sed 's/^-P//'`"; shift 1;;
+    -B) TABUSWAP=1; shift;;
     -X) CORE_ITERS="$2"; CORE_X_GIVEN=true; shift 2;;
     -X[0-9]*) CORE_ITERS="`echo $1|sed 's/^-X//'`"; CORE_X_GIVEN=true; shift 1;;
     -*) die "unknown option '$1'";;
@@ -129,6 +143,12 @@ done
 
 echo "X$CORE_ITERS" | grep '^X[0-9][0-9]*$' >/dev/null || die "-X needs a non-negative integer, not '$CORE_ITERS'"
 $CORE_X_GIVEN && [ "$CORE_ITERS" -eq 0 ] && CORE_REFINE=0
+echo "X$TABUSWAP_STARTS" | grep '^X-*[0-9][0-9]*$' >/dev/null || die "BLANT_CLUSTERS_TABUSWAP_STARTS must be an integer, not '$TABUSWAP_STARTS'"
+echo "X$TABUSWAP_ITERS" | grep '^X[0-9][0-9]*$' >/dev/null || die "BLANT_CLUSTERS_TABUSWAP_ITERS must be a non-negative integer, not '$TABUSWAP_ITERS'"
+[ $TABUSWAP = 1 ] || TABUSWAP_STARTS=-1
+# with -B, of two communities of the same size the one with more edges comes first, so that it is the one the overlap
+# filter keeps (with -M every large community has the same size, and the TabuSwap is usually the densest)
+[ $TABUSWAP = 1 ] && SUBFINAL_SORT="-k 2nr -k 3nr -k 5n"
 [ $# -ne 4 ] && die "expecting exactly 4 mandatory arguments, but you supplied $#"
 
 # Temporary Filename + Directory (both, you can use either, note they'll have different random stuff in the XXXXXX part)
@@ -245,6 +265,7 @@ for edgeDensity in "${EDs[@]}"; do
 	OVERLAP='$OVERLAP'; minEdgeMean='$minEdgeMean'; coreNoSkip=ENVIRON["BLANT_CLUSTERS_NOSKIP"]; # debugging: refine even covered communities
 	coreNoEstimate=ENVIRON["BLANT_CLUSTERS_NOESTIMATE"]; # debugging: add every region for real (exercises undo)
 	coreNoRounds=ENVIRON["BLANT_CLUSTERS_NOROUNDS"]; # debugging: fill only, no region explorations
+	tabuswapStarts='$TABUSWAP_STARTS'; tabuswapIters='$TABUSWAP_ITERS'; # TabuSwap search (-B): starts besides the peel (-1 = off), tabu steps
 		M=1*'$minClusArg'; if(M>=1) minClus=M;
 		else {
 		    m='$numEdges'; n='$numNodes'; eps=m/choose(n,2);
@@ -460,6 +481,110 @@ for edgeDensity in "${EDs[@]}"; do
 		for(v in S) if(v in coreNodeClus) for(c in coreNodeClus[v]) if(++cnt[c] > lim) return 1;
 		return 0;
 	    }
+	    function TabuSwapLoad(set,    v) {
+		delete S; delete edgesIntoS; delete wgtIntoS; edgeCount=wgtEdgeCount=0;
+		for(v in set) { edgeCount+=edgesIntoS[v]+0; wgtEdgeCount+=wgtIntoS[v]+0; S[v]=1; IntoS(v,1); }
+	    }
+	    function TabuSwapPeel(out,    v,w,d,x,n,e,pd,stk,top) { # degeneracy peel of the whole graph down to ED and maxClus
+		delete out; n=0; e=0;
+		for(v in edge) { d=length(edge[v]); pd[v]=d; out[v]=1; ++n; e+=d; stk[d][++top[d]]=v; }
+		e/=2; d=0;
+		while(n>1 && (n>maxClus || e/(n*(n-1)/2) < ED)) {
+		    while(!(top[d]+0)) ++d;
+		    v=stk[d][top[d]]; delete stk[d][top[d]--];
+		    if(!(v in out) || pd[v]!=d) continue; # stale entry
+		    delete out[v]; --n; e-=d;
+		    for(w in edge[v]) if(w in out) { x=--pd[w]; stk[x][++top[x]]=w; if(x<d) d=x; }
+		}
+	    }
+	    # best outside node that is not tabu
+	    function TabuSwapBestOut(    d,t,w,m,c) {
+		for(d=maxOut; d>0; d--) {
+		    m=0;
+		    for(t=outTop[d]+0; t>0; t--) {
+			w=outStk[d][t];
+			if((w in S) || edgesIntoS[w]!=d) { if(t==outTop[d]) { delete outStk[d][t]; --outTop[d]; } continue; }
+			if((w in tabuswapTabuAdd) && tabuswapTabuAdd[w]>=tabuswapIt) continue;
+			c[++m]=w; if(m>=4) break;
+		    }
+		    if(d==maxOut && !(outTop[d]+0)) maxOut=d-1;
+		    if(m) return c[1+int(rand()*m)];
+		}
+		return "";
+	    }
+	    # worst member that is not tabu
+	    function TabuSwapWorstIn(    d,t,v,m,k,c,seen) {
+		for(d=minIn; d<=cN; d++) {
+		    m=0; k=0; delete seen;
+		    for(t=1; t<=inTop[d]+0; t++) {
+			v=inStk[d][t];
+			if((v in S) && !(v in seen) && edgesIntoS[v]+0==d) {
+			    seen[v]=1; inStk[d][++k]=v;
+			    if(m<8 && (!(v in tabuswapTabuRem) || tabuswapTabuRem[v]<tabuswapIt)) c[++m]=v;
+			}
+		    }
+		    for(t=k+1; t<=inTop[d]+0; t++) delete inStk[d][t];
+		    inTop[d]=k; if(k==0 && d==minIn) minIn=d+1;
+		    if(m) return c[1+int(rand()*m)];
+		}
+		return "";
+	    }
+	    # S is returned if it beats the best of this start (return 1) and the overall best
+	    function TabuSwapRecord(    v) {
+		if(!CoreValid() || cN>maxClus || (edgeCount>0 && wgtEdgeCount/edgeCount<minEdgeMean)) return 0;
+		if(cN<runN || (cN==runN && edgeCount<=runE)) return 0;
+		runN=cN; runE=edgeCount;
+		if(cN>tabuswapN || (cN==tabuswapN && edgeCount>tabuswapE)) {
+		    delete tabuswapBest; for(v in S) tabuswapBest[v]=1; tabuswapN=cN; tabuswapE=edgeCount; tabuswapFrom=tabuswapStart;
+		}
+		return 1;
+	    }
+	    function TabuSwapSearch(iters,    noimp,u,v) {
+		delete corePre; CoreInit(); coreCap=maxClus; runN=0; runE=-1;
+		delete tabuswapTabuAdd; delete tabuswapTabuRem; tabuswapIt=0;
+		CoreFill(); TabuSwapRecord();
+		noimp=0;
+		while(noimp<iters && cN<coreCap) {
+		    ++tabuswapIt; ++noimp; ++tabuswapSteps;
+		    if(CoreValid()) { # one more node fits: take it, then aim one node higher again
+			CoreFill(); if(TabuSwapRecord()) noimp=0;
+			if(cN>=coreCap || (u=TabuSwapBestOut())=="") break;
+			CoreAdd(u); continue;
+		    }
+		    if((v=TabuSwapWorstIn())=="") break;
+		    CoreDrop(v); tabuswapTabuAdd[v]=tabuswapIt+7+int(rand()*4); # do not take it straight back
+		    if((u=TabuSwapBestOut())=="") break;
+		    CoreAdd(u); tabuswapTabuRem[u]=tabuswapIt+MAX(3,int(cN/10))+int(rand()*4); # nor drop the new one soon
+		}
+	    }
+	    # the size of largest connected component of set, into out
+	    function TabuSwapComponent(set,out,    s,v,w,q,h,t,seen,best,n) {
+		delete out; best=0;
+		for(s in set) if(!(s in seen)) {
+		    delete q; h=1; t=0; q[++t]=s; seen[s]=1;
+		    while(h<=t) { v=q[h++]; for(w in edge[v]) if((w in set) && !(w in seen)) { seen[w]=1; q[++t]=w; } }
+		    if(t>best) { best=t; delete out; for(n=1;n<=t;n++) out[q[n]]=1; }
+		}
+		return best;
+	    }
+	    function TabuSwapPhase(    i,j,b,used,start,comp,oldOrder) {
+		oldOrder=PROCINFO["sorted_in"]; PROCINFO["sorted_in"]="";
+		tabuswapN=0; tabuswapE=-1; delete tabuswapBest; tabuswapSteps=0;
+		tabuswapStart="peel"; TabuSwapPeel(start); tabuswapPeelN=length(start);
+		TabuSwapLoad(start); TabuSwapSearch(tabuswapIters);
+		for(j=1; j<=tabuswapStarts; j++) { # then the largest communities reported above
+		    b=0; for(i=1;i<=numClus;i++) if(!(i in used) && (b==0 || length(cluster[i])>length(cluster[b]))) b=i;
+		    if(!b) break;
+		    used[b]=1; tabuswapStart="community "j; TabuSwapLoad(cluster[b]); TabuSwapSearch(tabuswapIters);
+		}
+		if(tabuswapN>0 && TabuSwapComponent(tabuswapBest,comp)<tabuswapN) { # a community must be connected
+		    TabuSwapLoad(comp); cN=length(S);
+		    delete tabuswapBest; tabuswapN=0;
+		    if(CoreValid() && (edgeCount==0 || wgtEdgeCount/edgeCount>=minEdgeMean)) { for(i in S) tabuswapBest[i]=1; tabuswapN=cN; }
+		}
+		TabuSwapLoad(tabuswapBest);
+		PROCINFO["sorted_in"]=oldOrder;
+	    }
 	    function highRelClusCount(u, v) { # Heuristic
 		if(!(u in count) || count[u]==0) return 1;
 		if(!(v in count) || count[v]==0) return 0;
@@ -616,6 +741,19 @@ for edgeDensity in "${EDs[@]}"; do
 			# we eliminate NOTHING in this loop.
 			for(i=1;i<Slen*(1-'$OVERLAP');i++) started[Sorder[i]]=1;
 		    }
+		}
+		if(tabuswapStarts>=0) {
+		    TabuSwapPhase();
+		    if(tabuswapN>=minClus && tabuswapN>=2) {
+			printf "%d %d %g", tabuswapN, edgeCount, wgtEdgeCount;
+			oldOrder=PROCINFO["sorted_in"]; PROCINFO["sorted_in"]="@ind_str_asc";
+			for(u in S) printf " %s", u;
+			PROCINFO["sorted_in"]=oldOrder;
+			print "";
+		    }
+		    if('$VERBOSE')
+			printf "CORE TabuSwap: peel start %d nodes; best %d nodes, %d edges, from %s; %d search steps\n",
+			    tabuswapPeelN, tabuswapN, edgeCount, tabuswapFrom, tabuswapSteps >"/dev/stderr"
 		}
 		if('$VERBOSE' && coreRefine)
 		    printf "CORE refinement: %d refined, %d skipped (already covered), %d reverted, %d region rounds, %d rounds undone\n",
