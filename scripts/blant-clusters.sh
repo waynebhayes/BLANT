@@ -28,20 +28,19 @@ OPTIONS (added BEFORE the blant.exe name)
        it as a p-value and set the smallest cluster to whatever size gives the number of edges a p-value less than this;
        default behaviour is to demand a cluster whose number of edges has p-value < 1/(n choose 2)^2 (heuristic).
     -M largest: stop building a community if it reaches this size (default: no limit)
+    -X N: CORE refinement: grow each community, then try up to N region-exploration rounds on it (default 0 = off;
+	1 is usually enough).
+    -B: after all communities are built, search for the biggest one. The search starts from the whole graph peeled
+	down to the threshold and from the 8 largest communities found, and swaps members for outside nodes until one
+	more node fits. The largest valid, connected community it sees is reported as one more community (communities
+	it mostly covers are then dropped by -o), and communities of equal size are ranked by edge count. It cannot come
+	out smaller than the biggest community found, which is one of its starts. It costs extra builder time.
+	Environment: BLANT_CLUSTERS_TABUSWAP_STARTS sets the number of starts besides the peel (default 8);
+	BLANT_CLUSTERS_TABUSWAP_ITERS (default 1000) sets how many swaps without improvement end each start.
     -sSAMPLE_METHOD: BLANT's sampling method (reasonable choices are MCMC, NBE, EBE, or RES)
     -o OVERLAP: (default 0.5); the maximum allowed fractional overlap between a new cluster and any one previously discovered
 	cluster (though it can overlap by more than this with MULTIPLE previous clusters). If it overlaps more than this with
 	any ONE previous cluster, it is discarded.
-    -X N: run up to N CORE 'region explorations' (pieterhv.nl/project_max_clique.html) per cluster build, each time
-	the greedy build gets stuck; 0 (the default) disables it. Each exploration adds a connected region of
-	REGION_MIN..REGION_MAX (10..200) random nodes outside the cluster, then evicts the same number of
-	worst-connected nodes. EXPENSIVE: measured 1x-29x slower for clusters up to 3% larger, often 0% larger, and
-	it costs distinct communities, so it is only worth it on a big network where the top community is the point.
-	A build whose frontier simply runs dry is NOT stuck and is left alone unless -XD is also given.
-    -XD: with -X N, also run region explorations when the frontier drains (the build ran out of candidates), not only
-	when it is stuck on density failures. This is what helps huge sparse networks, where almost nothing fails the
-	density test (FlyWire, ED 0.001, -M 3000: 49585 -> 56568 edges at the same size), but on small networks it
-	replaces finished short communities with near-copies of the biggest one; best used with -o 1 or -1.
 PREDICTION
     -PN: perform edge prediction of up to N edges for each node on the 'periphery' of a communty because it has
 	as many as N too few edges into the community to be added; prediction seems to work better with larger
@@ -89,14 +88,19 @@ QUIET=-q
 PRECISION=-p0.9L
 PRINT_MEMBERS=1
 DENSITY_LEEWAY=0.95 # factor by which we can _initially_ keep a node in the cluster even though it lowers the density
-CORE_EXPLORE=0 # -X: how many CORE region explorations to allow per cluster build; 0 disables
-EXPLORE_DRAINED=0 # -XD: also allow region exploration when the frontier drains, not only when the build is stuck
-REGION_MIN=10 # smallest random region size for region exploration
-REGION_MAX=200 # largest random region size for region exploration
 
 # ensure the subfinal sort is always the same... we sort by size since the edge density is (roughly) constant
 SUBFINAL_SORT="-k 2nr -k 5n"
 BLANT_FILES=''
+
+# CORE algorithm parameters
+CORE_ITERS=0  # number of region exploration rounds per community (0 disables)
+CORE_STALL=5  # stop refining after this many consecutive non-improving rounds
+# TabuSwap search (-B): how many of the largest communities to restart from besides the peel
+# (-1 switches the search off), and how many tabu steps without improvement end a start
+TABUSWAP=0
+TABUSWAP_STARTS=${BLANT_CLUSTERS_TABUSWAP_STARTS:-8}
+TABUSWAP_ITERS=${BLANT_CLUSTERS_TABUSWAP_ITERS:-1000}
 
 while echo "X$1" | grep '^X-' >/dev/null; do # first argument is an option
     case "$1" in
@@ -125,12 +129,20 @@ while echo "X$1" | grep '^X-' >/dev/null; do # first argument is an option
     -o) OVERLAP="$2"; shift 2;;
     -o[0-9]*) OVERLAP="`echo $1|sed 's/^-o//'`"; shift 1;;
     -P[0-9]*) EDGE_PREDICT="`echo $1|sed 's/^-P//'`"; shift 1;;
-    -XD) EXPLORE_DRAINED=1; shift;;
-    -X) CORE_EXPLORE="$2"; shift 2;;
-    -X[0-9]*) CORE_EXPLORE="`echo $1|sed 's/^-X//'`"; shift 1;;
+    -X) CORE_ITERS="$2"; shift 2;;
+    -X[0-9]*) CORE_ITERS="`echo $1|sed 's/^-X//'`"; shift 1;;
+    -B) TABUSWAP=1; shift;;
     -*) die "unknown option '$1'";;
     esac
 done
+
+echo "X$CORE_ITERS" | grep '^X[0-9][0-9]*$' >/dev/null || die "-X needs a non-negative integer, not '$CORE_ITERS'"
+echo "X$TABUSWAP_STARTS" | grep '^X-*[0-9][0-9]*$' >/dev/null || die "BLANT_CLUSTERS_TABUSWAP_STARTS must be an integer, not '$TABUSWAP_STARTS'"
+echo "X$TABUSWAP_ITERS" | grep '^X[0-9][0-9]*$' >/dev/null || die "BLANT_CLUSTERS_TABUSWAP_ITERS must be a non-negative integer, not '$TABUSWAP_ITERS'"
+[ $TABUSWAP = 1 ] || TABUSWAP_STARTS=-1
+# with -B, of two communities of the same size the one with more edges comes first, so that it is the one the overlap
+# filter keeps (with -M every large community has the same size, and the TabuSwap is usually the densest)
+[ $TABUSWAP = 1 ] && SUBFINAL_SORT="-k 2nr -k 3nr -k 5n"
 
 [ $# -ne 4 ] && die "expecting exactly 4 mandatory arguments, but you supplied $#"
 
@@ -244,8 +256,8 @@ for edgeDensity in "${EDs[@]}"; do
 	sort -T $TMPDIR -gr | # > $BLANT_FILES/clus$k.sorted  # sorted [weighted] cluster-counts of all the nodes, largest-to-smallest
 	hawk ' # build the actual communities; may require huge amounts of RAM and CPU, eg 10GB and 12-24h for 9wiki-topcats
 	    BEGIN{if("'$RANDOM_SEED'") srand('$RANDOM_SEED');else Srand();OFS="\t"; ID=0; edgePredict='"$EDGE_PREDICT"';
-		coreAttempts=0; CORE_ATTEMPTS_MAX='$CORE_EXPLORE'; REGION_MIN='$REGION_MIN'; REGION_MAX='$REGION_MAX';
-		exploreDrained='$EXPLORE_DRAINED';
+		ED='$edgeDensity'; maxClus='$maxClus'; coreIters='$CORE_ITERS'; coreStall='$CORE_STALL'; minEdgeMean='$minEdgeMean';
+		tabuswapStarts='$TABUSWAP_STARTS'; tabuswapIters='$TABUSWAP_ITERS'; # (-B): starts besides the peel (-1 = off), tabu steps
 		M=1*'$minClusArg'; if(M>=1) minClus=M;
 		else {
 		    m='$numEdges'; n='$numNodes'; eps=m/choose(n,2);
@@ -297,14 +309,6 @@ for edgeDensity in "${EDs[@]}"; do
 		wgtEdgeCount -= wgtIntoS[v]+0;
 		IntoS(v,-1);
 	    }
-	    function RebuildSorder(   i,v,n,newOrder,kept) {
-		n=0;
-		for(i=1;i<=SordN;i++) { v=Sorder[i]; if((v in S) && !(v in kept)) { kept[v]=1; newOrder[++n]=v; } }
-		for(v in S) if(!(v in kept)) { kept[v]=1; newOrder[++n]=v; }
-		delete Sorder;
-		for(i=1;i<=n;i++) Sorder[i]=newOrder[i];
-		SordN=n;
-	    }
 	    function highRelClusCount(u, v) { # Heuristic
 		if(!(u in count) || count[u]==0) return 1;
 		if(!(v in count) || count[v]==0) return 0;
@@ -325,60 +329,227 @@ for edgeDensity in "${EDs[@]}"; do
 		    PROCINFO["sorted_in"]=oldOrder;
 		}
 	    }
-	    function RandomNodeNotInS(   i,off,u) {
-		if(numAllNodes<=0) return "";
-		off = int(rand()*numAllNodes);
-		for(i=1;i<=numAllNodes;i++) {
-		    u = allNodes[((off+i-1) % numAllNodes)+1];
-		    if(!(u in S)) return u;
-		}
-		return ""; # every node is already in S
+	    # ---- CORE (Clique Optimization with Region Exploration, pieterhv.nl/project_max_clique.html) ----
+	    # Per-degree stacks of members and outside nodes find the best outside node and worst member without scanning.
+	    function CorePushOut(w,d) { outStk[d][++outTop[d]]=w; if(d>maxOut) maxOut=d; }
+	    function CorePushIn(v,d)  { inStk[d][++inTop[d]]=v; if(d<minIn) minIn=d; }
+	    function CoreInit(    v,w) {
+		delete mem; delete memPos; delete outStk; delete outTop; delete inStk; delete inTop;
+		Slen=0; maxOut=0; minIn=2147483647; nLog=0; logging=0;
+		for(v in S) { mem[++Slen]=v; memPos[v]=Slen; CorePushIn(v, edgesIntoS[v]+0); }
+		for(w in edgesIntoS) if(!(w in S) && edgesIntoS[w]>0) CorePushOut(w, edgesIntoS[w]);
 	    }
-	    function CoreRegionExplore(   target,rn,i,u,v,w,d,best,bestDeg,cnt,added,oldOrder) {
-		if(coreAttempts >= CORE_ATTEMPTS_MAX) return 0;
-		target = REGION_MIN + int(rand()*(REGION_MAX-REGION_MIN+1));
-		if(target > numAllNodes-length(S)) target = numAllNodes-length(S);
-		if(target < 1) return 0;
-		++coreAttempts;
-		delete R; delete Rorder; delete degIntoR; rn=0; u=RandomNodeNotInS();
-		oldOrder=PROCINFO["sorted_in"]; PROCINFO["sorted_in"]=""; # plain for-in is much faster here
-		while(rn < target) {
-		    if(u=="") { u=RandomNodeNotInS(); if(u=="") break; } # no region neighbor left: new island
-		    R[u]=1; Rorder[++rn]=u;
-		    for(w in edge[u]) if(!(w in R)) ++degIntoR[w];
-		    best=""; bestDeg=-1; cnt=0;
-		    for(i=1; i<=3 && i<=rn; i++) {
-			v = Rorder[1+int(rand()*rn)];
-			if(!(v in edge)) continue;
-			for(w in edge[v]) {
-			    if((w in R) || (w in S)) continue;
-			    d = degIntoR[w]+0;
-			    if(d > bestDeg) { bestDeg=d; best=w; cnt=1; }
-			    else if(d==bestDeg && int(rand()*++cnt)==0) best=w;
+	    # Update the edges into S of each neighbor and push it onto the stack for its new degree.
+	    function CoreInto(u,d,    w,x) {
+		if(!(u in edge)) return;
+		for(w in edge[u]) { # CorePushIn/CorePushOut inlined for speed
+		    x=(edgesIntoS[w]+=d); wgtIntoS[w]+=d*edge[u][w];
+		    if(w in S) { inStk[x][++inTop[x]]=w; if(x<minIn) minIn=x; }
+		    else if(x>0) { outStk[x][++outTop[x]]=w; if(x>maxOut) maxOut=x; }
+		}
+	    }
+	    # Add or remove one node of S, keeping counts and stacks current and logging the move for CoreUndo.
+	    function CoreAdd(u) {
+		edgeCount += edgesIntoS[u]+0; wgtEdgeCount += wgtIntoS[u]+0;
+		S[u]=1; mem[++Slen]=u; memPos[u]=Slen;
+		CoreInto(u,1); CorePushIn(u, edgesIntoS[u]+0);
+		if(logging) { logN[++nLog]=u; logT[nLog]=1 }
+	    }
+	    function CoreDrop(v,    p,last) {
+		delete S[v];
+		edgeCount -= edgesIntoS[v]+0; wgtEdgeCount -= wgtIntoS[v]+0;
+		p=memPos[v]; last=mem[Slen]; mem[p]=last; memPos[last]=p; delete mem[Slen]; delete memPos[v]; --Slen;
+		CoreInto(v,-1); if(edgesIntoS[v]>0) CorePushOut(v, edgesIntoS[v]);
+		if(logging) { logN[++nLog]=v; logT[nLog]=-1 }
+	    }
+	    function CoreUndo(    i) { logging=0; for(i=nLog;i>=1;i--) if(logT[i]>0) CoreDrop(logN[i]); else CoreAdd(logN[i]); nLog=0 }
+	    function CoreBestOut(    t,w) { # outside node with the most edges into S, or "" if S has no outside neighbors
+		for(; maxOut>0; --maxOut) {
+		    for(t=outTop[maxOut]+0; t>0; --t) {
+			w=outStk[maxOut][t];
+			if(!(w in S) && edgesIntoS[w]==maxOut) { outTop[maxOut]=t; return w; }
+			delete outStk[maxOut][t];
+		    }
+		    outTop[maxOut]=0;
+		}
+		return "";
+	    }
+	    function CoreWorstIn(    t,v) { # member with the fewest edges into S, or "" if S is empty
+		for(; minIn<Slen; ++minIn) {
+		    for(t=inTop[minIn]+0; t>0; --t) {
+			v=inStk[minIn][t];
+			if((v in S) && edgesIntoS[v]+0==minIn) { inTop[minIn]=t; return v; }
+			delete inStk[minIn][t];
+		    }
+		    inTop[minIn]=0;
+		}
+		return "";
+	    }
+	    function CoreValid() { return Slen<2 || edgeCount/(Slen*(Slen-1)/2) >= ED }
+	    # CORE add_node: add the best outside node while the density stays at least ED.
+	    function CoreGrow(    b) {
+		while(Slen < maxClus) {
+		    b=CoreBestOut();
+		    if(b=="" || (edgeCount+edgesIntoS[b])/((Slen+1)*Slen/2) < ED) break;
+		    CoreAdd(b);
+		}
+	    }
+	    # CORE select_neighbor_node: build a connected region of up to R outside nodes starting from x.
+	    function CoreRegion(x,R,    r,v,d,bd) {
+		delete reg; delete regDeg; delete regO; nReg=0;
+		while(x!="" && nReg<R) {
+		    reg[x]=1; regO[++nReg]=x;
+		    if(x in edge) for(v in edge[x]) ++regDeg[v];
+		    bd=0; x="";
+		    for(r in reg) if(r in graphletNeighbors) for(v in graphletNeighbors[r]) if(!(v in S) && !(v in reg)) {
+			d=edgesIntoS[v]+regDeg[v]; if(d>bd) { bd=d; x=v }
+		    }
+		}
+		return nReg;
+	    }
+	    # One CORE region_exploration round: swap a region into S and keep the result only if S improves.
+	    function CoreRound(    before,eBefore,x,i,m,t,v,R) {
+		before=Slen; eBefore=edgeCount;
+		v=mem[1+int(rand()*Slen)]; x="";
+		PROCINFO["sorted_in"]="randsort";
+		if(v in graphletNeighbors) for(t in graphletNeighbors[v]) if(!(t in S)) { x=t; break }
+		PROCINFO["sorted_in"]="";
+		if(x=="") return 0;
+		R=MIN(2+int(rand()*MIN(8,int(Slen/4)+1)), maxClus-Slen);
+		if(R<1 || CoreRegion(x,R)<1) return 0;
+		nLog=0; logging=1; m=0;
+		for(i=1;i<=nReg;i++) if(Slen<maxClus) { CoreAdd(regO[i]); ++m; }
+		for(i=1; i<=m && (x=CoreWorstIn())!=""; i++) CoreDrop(x);
+		while(Slen>1 && !CoreValid() && (x=CoreWorstIn())!="") CoreDrop(x);
+		CoreGrow();
+		if(Slen>before || (Slen==before && edgeCount>eBefore)) { logging=0; return 1; }
+		CoreUndo(); ++coreUndone; return 0;
+	    }
+	    # Rebuild Sorder to match S after refinement, keeping the original joining order first.
+	    function CoreSorder(nOld,    i,n2,v,inO) {
+		n2=0; for(i=1;i<=nOld;i++) if((Sorder[i] in S) && !(Sorder[i] in inO)) { Sorder[++n2]=Sorder[i]; inO[Sorder[i]]=1 }
+		i=n2; for(v in S) if(!(v in inO)) Sorder[++n2]=v;
+		return i;
+	    }
+	    function CoreRestore(keep,    v,gone) { # set S back to the set keep
+		logging=0;
+		for(v in S) if(!(v in keep)) gone[v]=1;
+		for(v in gone) CoreDrop(v);
+		for(v in keep) if(!(v in S)) CoreAdd(v);
+	    }
+	    function CoreRefine(    it,no,v,pre,wOK) {
+		wOK=(wgtEdgeCount >= '$minEdgeMean'*edgeCount); for(v in S) pre[v]=1;
+		CoreInit(); CoreGrow(); no=0;
+		for(it=1; it<=coreIters && no<coreStall; it++) { ++coreRounds; if(CoreRound()) no=0; else ++no; }
+		# Undo refinement if it pushed the edge-weight mean below the -emt threshold.
+		if(wOK && wgtEdgeCount < '$minEdgeMean'*edgeCount) CoreRestore(pre);
+	    }
+	    # ---- TabuSwap search (-B): the largest community the build did not find ----
+	    function TabuSwapLoad(set,    v) { # rebuild S from set; an internal edge is counted when its later end joins
+		delete S; delete edgesIntoS; delete wgtIntoS; edgeCount=wgtEdgeCount=0;
+		for(v in set) { edgeCount+=edgesIntoS[v]+0; wgtEdgeCount+=wgtIntoS[v]+0; S[v]=1; IntoS(v,1); }
+	    }
+	    function TabuSwapPeel(out,    v,w,d,x,n,e,pd,stk,top) { # degeneracy peel of the whole graph down to ED and maxClus
+		delete out; n=0; e=0;
+		for(v in edge) { d=length(edge[v]); pd[v]=d; out[v]=1; ++n; e+=d; stk[d][++top[d]]=v; }
+		e/=2; d=0;
+		while(n>1 && (n>maxClus || e/(n*(n-1)/2) < ED)) {
+		    while(!(top[d]+0)) ++d;
+		    v=stk[d][top[d]]; delete stk[d][top[d]--];
+		    if(!(v in out) || pd[v]!=d) continue; # stale entry
+		    delete out[v]; --n; e-=d;
+		    for(w in edge[v]) if(w in out) { x=--pd[w]; stk[x][++top[x]]=w; if(x<d) d=x; }
+		}
+	    }
+	    # best outside node that is not tabu
+	    function TabuSwapBestOut(    d,t,w,m,c) {
+		for(d=maxOut; d>0; d--) {
+		    m=0;
+		    for(t=outTop[d]+0; t>0; t--) {
+			w=outStk[d][t];
+			if((w in S) || edgesIntoS[w]!=d) { if(t==outTop[d]) { delete outStk[d][t]; --outTop[d]; } continue; }
+			if((w in tabuswapTabuAdd) && tabuswapTabuAdd[w]>=tabuswapIt) continue;
+			c[++m]=w; if(m>=4) break;
+		    }
+		    if(d==maxOut && !(outTop[d]+0)) maxOut=d-1;
+		    if(m) return c[1+int(rand()*m)];
+		}
+		return "";
+	    }
+	    # worst member that is not tabu
+	    function TabuSwapWorstIn(    d,t,v,m,k,c,seen) {
+		for(d=minIn; d<=Slen; d++) {
+		    m=0; k=0; delete seen;
+		    for(t=1; t<=inTop[d]+0; t++) {
+			v=inStk[d][t];
+			if((v in S) && !(v in seen) && edgesIntoS[v]+0==d) {
+			    seen[v]=1; inStk[d][++k]=v;
+			    if(m<8 && (!(v in tabuswapTabuRem) || tabuswapTabuRem[v]<tabuswapIt)) c[++m]=v;
 			}
 		    }
-		    u=best;
+		    for(t=k+1; t<=inTop[d]+0; t++) delete inStk[d][t];
+		    inTop[d]=k; if(k==0 && d==minIn) minIn=d+1;
+		    if(m) return c[1+int(rand()*m)];
 		}
-		if(rn==0) { PROCINFO["sorted_in"]=oldOrder; return 0; }
-		added=0;
-		for(i=1;i<=rn;i++) {
-		    v=Rorder[i]; if(v in S) continue;
-		    edgeCount += edgesIntoS[v]+0; wgtEdgeCount += wgtIntoS[v]+0;
-		    S[v]=1; IntoS(v,1); ++added;
-		    AppendNeighbors(v, origin); # continue the build from the new region
+		return "";
+	    }
+	    # S is returned if it beats the best of this start (return 1) and the overall best
+	    function TabuSwapRecord(    v) {
+		if(!CoreValid() || Slen>maxClus || (edgeCount>0 && wgtEdgeCount/edgeCount<minEdgeMean)) return 0;
+		if(Slen<runN || (Slen==runN && edgeCount<=runE)) return 0;
+		runN=Slen; runE=edgeCount;
+		if(Slen>tabuswapN || (Slen==tabuswapN && edgeCount>tabuswapE)) {
+		    delete tabuswapBest; for(v in S) tabuswapBest[v]=1; tabuswapN=Slen; tabuswapE=edgeCount; tabuswapFrom=tabuswapStart;
 		}
-		if(added>length(S)) added=length(S);
-		delete inDeg; for(v in S) inDeg[v]=edgesIntoS[v]+0;
-		PROCINFO["sorted_in"]="@val_num_asc"; # evict the nodes with the fewest edges into S
-		i=0; for(v in inDeg) Evict[++i]=v;
-		for(i=1; i<=added; i++) RemoveFromS(Evict[i]);
-		delete Evict;
-		RebuildSorder();
-		PROCINFO["sorted_in"]=oldOrder;
 		return 1;
 	    }
+	    function TabuSwapSearch(iters,    noimp,u,v) {
+		CoreInit(); runN=0; runE=-1;
+		delete tabuswapTabuAdd; delete tabuswapTabuRem; tabuswapIt=0;
+		CoreGrow(); TabuSwapRecord();
+		noimp=0;
+		while(noimp<iters && Slen<maxClus) {
+		    ++tabuswapIt; ++noimp; ++tabuswapSteps;
+		    if(CoreValid()) { # one more node fits: take it, then aim one node higher again
+			CoreGrow(); if(TabuSwapRecord()) noimp=0;
+			if(Slen>=maxClus || (u=TabuSwapBestOut())=="") break;
+			CoreAdd(u); continue;
+		    }
+		    if((v=TabuSwapWorstIn())=="") break;
+		    CoreDrop(v); tabuswapTabuAdd[v]=tabuswapIt+7+int(rand()*4); # do not take it straight back
+		    if((u=TabuSwapBestOut())=="") break;
+		    CoreAdd(u); tabuswapTabuRem[u]=tabuswapIt+MAX(3,int(Slen/10))+int(rand()*4); # nor drop the new one soon
+		}
+	    }
+	    # the size of largest connected component of set, into out
+	    function TabuSwapComponent(set,out,    s,v,w,q,h,t,seen,best,n) {
+		delete out; best=0;
+		for(s in set) if(!(s in seen)) {
+		    delete q; h=1; t=0; q[++t]=s; seen[s]=1;
+		    while(h<=t) { v=q[h++]; for(w in edge[v]) if((w in set) && !(w in seen)) { seen[w]=1; q[++t]=w; } }
+		    if(t>best) { best=t; delete out; for(n=1;n<=t;n++) out[q[n]]=1; }
+		}
+		return best;
+	    }
+	    function TabuSwapPhase(    i,j,b,used,start,comp,oldOrder) {
+		oldOrder=PROCINFO["sorted_in"]; PROCINFO["sorted_in"]="";
+		tabuswapN=0; tabuswapE=-1; delete tabuswapBest; tabuswapSteps=0;
+		tabuswapStart="peel"; TabuSwapPeel(start); tabuswapPeelN=length(start);
+		TabuSwapLoad(start); TabuSwapSearch(tabuswapIters);
+		for(j=1; j<=tabuswapStarts; j++) { # then the largest communities reported above
+		    b=0; for(i=1;i<=numClus;i++) if(!(i in used) && (b==0 || length(cluster[i])>length(cluster[b]))) b=i;
+		    if(!b) break;
+		    used[b]=1; tabuswapStart="community "j; TabuSwapLoad(cluster[b]); TabuSwapSearch(tabuswapIters);
+		}
+		if(tabuswapN>0 && TabuSwapComponent(tabuswapBest,comp)<tabuswapN) { # a community must be connected
+		    TabuSwapLoad(comp); Slen=length(S);
+		    delete tabuswapBest; tabuswapN=0;
+		    if(CoreValid() && (edgeCount==0 || wgtEdgeCount/edgeCount>=minEdgeMean)) { for(i in S) tabuswapBest[i]=1; tabuswapN=Slen; }
+		}
+		TabuSwapLoad(tabuswapBest);
+		PROCINFO["sorted_in"]=oldOrder;
+	    }
 	    END{n=length(degree); # number of nodes in the input network
-		if('$CORE_EXPLORE'>0) for(u in degree) allNodes[++numAllNodes]=u; # for random region starts
 		if('$edgeDensity'==1) density_leeway=1;
 		else density_leeway = '$DENSITY_LEEWAY';
 		# make cluster and started empty sets; started is a list of nodes we should NOT start a new BFS on
@@ -393,21 +564,13 @@ for edgeDensity in "${EDs[@]}"; do
 		    MakeEmptySet(S);
 		    MakeEmptySet(visitedQ);
 		    misses=0; # how many nodes have been skipped because they did not work?
-		    coreAttempts=0;
-		    SordN=0;
 		    if(QueueLength("Q")>0){QueueDelloc("Q");QueueAlloc("Q");}
 		    QueueAdd("Q", origin);
 		    visitedQ[origin] = 1;
 		    wgtEdgeCount = edgeCount = 0;
 		    delete edgesIntoS; delete wgtIntoS; # maintained: number [weight] of edges from each node into S
-		    while(1){
-			if(QueueLength("Q")==0) {
-			    if(!exploreDrained || !CoreRegionExplore()) break;
-			    misses=0;
-			    continue;
-			}
+		    while(QueueLength("Q")>0){
 			u = QueueNext("Q");
-			if(u in S) continue; # region exploration can pull a queued node into S
 			ASSERT(!(u in S),"u in S error");
 			newEdgeHits = edgesIntoS[u]+0;
 			wgtEdgeHits = wgtIntoS[u]+0;
@@ -421,7 +584,6 @@ for edgeDensity in "${EDs[@]}"; do
 			# slows the program by more than 100x (NOT an exaggeration)
 			# WARN(edgeCount == InducedEdges(edge,S),"Slen "Slen" edgeCount "edgeCount" Induced(S) "InducedEdges(edge,S));
 			Sorder[Slen]=u; # no need to delete this element if u fails because Slen will go down by 1
-			if(Slen>SordN) SordN=Slen;
 			if (Slen==1) {
 			    IntoS(u,1);
 			    AppendNeighbors(u, origin);
@@ -440,9 +602,11 @@ for edgeDensity in "${EDs[@]}"; do
 				edgeCount -= newEdgeHits;
 				wgtEdgeCount -= wgtEdgeHits;
 				if(++misses > MAX(Slen, n/100)) { # 1% of number of nodes is a heuristic...
-				    # rather than giving up, jump into a new region of the graph with CORE region exploration
-				    if(!CoreRegionExplore()) break;
-				    misses=0;
+				    # _instead_ of giving up, maybe here try CORE REGION EXPLORATION
+				    # { do actual region exploration } # this will probably slow things down...
+				    # if(++CoreExplorationAttempts > 20) break;
+				    # ... but maybe we can improve the results even more than post-processing?
+				    break;
 				}
 				# keep going until count decreases significantly; remove duplicate clusters in next awk
 			    } else {
@@ -452,6 +616,7 @@ for edgeDensity in "${EDs[@]}"; do
 			    }
 			}
 		    }
+		    sorderN=length(S); # size of Sorder, for CoreSorder
 		    if(QueueLength("Q")==0 && length(S) > 1) {
 			# post-process to remove nodes with too low in-cluster degree---quite relevant for lower density
 			# communities where a node may be added because it does not
@@ -489,6 +654,13 @@ for edgeDensity in "${EDs[@]}"; do
 			WARN(ed >= '$edgeDensity',"hmmm, ed is "ed);
 		    }
 		    Slen=length(S);
+		    if(coreIters>0 && Slen>=2 && Slen<maxClus && CoreValid()) {
+			oldOrder=PROCINFO["sorted_in"]; PROCINFO["sorted_in"]=""; # CORE does not need sorted loops
+			CoreRefine(); ++coreRefined;
+			CoreSorder(sorderN);
+			PROCINFO["sorted_in"]=oldOrder;
+		    }
+		    Slen=length(S);
 		    if(Slen>=minClus && wgtEdgeCount/edgeCount>='$minEdgeMean') {
 			maxEdges=choose(Slen,2);
 			++numClus; printf "%d %d %g", Slen, edgeCount, wgtEdgeCount
@@ -507,6 +679,22 @@ for edgeDensity in "${EDs[@]}"; do
 			# we eliminate NOTHING in this loop.
 			for(i=1;i<Slen*(1-'$OVERLAP');i++) started[Sorder[i]]=1;
 		    }
+		}
+		if('$VERBOSE' && coreIters>0)
+		    printf "CORE refinement (k=%d ED=%g): %d refined, %d rounds, %d undone\n",
+			'$k', ED, coreRefined, coreRounds, coreUndone >"/dev/stderr"
+		if(tabuswapStarts>=0) {
+		    TabuSwapPhase();
+		    if(tabuswapN>=minClus && tabuswapN>=2) {
+			printf "%d %d %g", tabuswapN, edgeCount, wgtEdgeCount;
+			oldOrder=PROCINFO["sorted_in"]; PROCINFO["sorted_in"]="@ind_str_asc";
+			for(u in S) printf " %s", u;
+			PROCINFO["sorted_in"]=oldOrder;
+			print "";
+		    }
+		    if('$VERBOSE')
+			printf "CORE TabuSwap: peel start %d nodes; best %d nodes, %d edges, from %s; %d search steps\n",
+			    tabuswapPeelN, tabuswapN, edgeCount, tabuswapFrom, tabuswapSteps >"/dev/stderr"
 		}
 	    }' "$TMPDIR/net4awk.el$W" - | # dash is the output of the above pipe (sorted cluster counts)
 	sort -T $TMPDIR -nr |
