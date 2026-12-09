@@ -308,7 +308,7 @@ for edgeDensity in "${EDs[@]}"; do
 		}
 	    }
 	    # ---- CORE (Clique Optimization with Region Exploration, pieterhv.nl/project_max_clique.html) ----
-	    # Per-degree stacks of members and outside nodes find the best outside node and worst member without scanning.
+	    # CORE: per-degree stacks of members and outside nodes find the best outside node and worst member without scanning.
 	    function CorePushOut(w,d) { outStk[d][++outTop[d]]=w; if(d>maxOut) maxOut=d; }
 	    function CorePushIn(v,d)  { inStk[d][++inTop[d]]=v; if(d<minIn) minIn=d; }
 	    function CoreInit(    v,w) {
@@ -317,7 +317,7 @@ for edgeDensity in "${EDs[@]}"; do
 		for(v in S) { mem[++Slen]=v; memPos[v]=Slen; CorePushIn(v, edgesIntoS[v]+0); }
 		for(w in edgesIntoS) if(!(w in S) && edgesIntoS[w]>0) CorePushOut(w, edgesIntoS[w]);
 	    }
-	    # Update the edges into S of each neighbor and push it onto the stack for its new degree.
+	    # CORE: update the edges into S of each neighbor and push it onto the stack for its new degree.
 	    function CoreInto(u,d,    w,x) {
 		if(!(u in edge)) return;
 		for(w in edge[u]) { # CorePushIn/CorePushOut inlined for speed
@@ -326,7 +326,7 @@ for edgeDensity in "${EDs[@]}"; do
 		    else if(x>0) { outStk[x][++outTop[x]]=w; if(x>maxOut) maxOut=x; }
 		}
 	    }
-	    # Add or remove one node of S, keeping counts and stacks current and logging the move for CoreUndo.
+	    # CORE: add or remove one node of S, keeping counts and stacks current and logging the move for CoreUndo.
 	    function CoreAdd(u) {
 		edgeCount += edgesIntoS[u]+0; wgtEdgeCount += wgtIntoS[u]+0;
 		S[u]=1; mem[++Slen]=u; memPos[u]=Slen;
@@ -364,7 +364,7 @@ for edgeDensity in "${EDs[@]}"; do
 		return "";
 	    }
 	    function CoreValid() { return Slen<2 || edgeCount/(Slen*(Slen-1)/2) >= ED }
-	    # CORE add_node: add the best outside node while the density stays at least ED.
+	    # CORE: add the best outside node while the density stays at least ED.
 	    function CoreGrow(    b) {
 		while(Slen < maxClus) {
 		    b=CoreBestOut();
@@ -372,7 +372,7 @@ for edgeDensity in "${EDs[@]}"; do
 		    CoreAdd(b);
 		}
 	    }
-	    # CORE select_neighbor_node: build a connected region of up to R outside nodes starting from x.
+	    # CORE: build a connected region of up to R outside nodes starting from x.
 	    function CoreRegion(x,R,    r,v,d,bd) {
 		delete reg; delete regDeg; delete regO; nReg=0;
 		while(x!="" && nReg<R) {
@@ -385,7 +385,7 @@ for edgeDensity in "${EDs[@]}"; do
 		}
 		return nReg;
 	    }
-	    # One CORE region_exploration round: swap a region into S and keep the result only if S improves.
+	    # CORE: one region exploration round, swap a region into S and keep the result only if S improves.
 	    function CoreRound(    before,eBefore,x,i,m,t,v,R) {
 		before=Slen; eBefore=edgeCount;
 		v=mem[1+int(rand()*Slen)]; x="";
@@ -403,7 +403,7 @@ for edgeDensity in "${EDs[@]}"; do
 		if(Slen>before || (Slen==before && edgeCount>eBefore)) { logging=0; return 1; }
 		CoreUndo(); ++coreUndone; return 0;
 	    }
-	    # Rebuild Sorder to match S after refinement, keeping the original joining order first.
+	    # CORE: rebuild Sorder to match S after refinement, keeping the original joining order first.
 	    function CoreSorder(nOld,    i,n2,v,inO) {
 		n2=0; for(i=1;i<=nOld;i++) if((Sorder[i] in S) && !(Sorder[i] in inO)) { Sorder[++n2]=Sorder[i]; inO[Sorder[i]]=1 }
 		i=n2; for(v in S) if(!(v in inO)) Sorder[++n2]=v;
@@ -419,7 +419,7 @@ for edgeDensity in "${EDs[@]}"; do
 		wOK=(wgtEdgeCount >= '$minEdgeMean'*edgeCount); for(v in S) pre[v]=1;
 		CoreInit(); CoreGrow(); no=0;
 		for(it=1; it<=coreIters && no<coreStall; it++) { ++coreRounds; if(CoreRound()) no=0; else ++no; }
-		# Undo refinement if it pushed the edge-weight mean below the -emt threshold.
+		# undo refinement if it pushed the edge-weight mean below the -emt threshold.
 		if(wOK && wgtEdgeCount < '$minEdgeMean'*edgeCount) CoreRestore(pre);
 	    }
 	    END{n=length(degree); # number of nodes in the input network
