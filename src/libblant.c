@@ -89,6 +89,51 @@ Gint_type ComputeExpansionAlpha(TINY_GRAPH *g, int k, Boolean edgeBased)
     return total;
 }
 
+// Count MCMC path alphas with subset DP. A path adds one node next to an end
+// of its last edge, so the number of ways to finish depends only on the node
+// set (mask) and on the pair of ends (u,v). Adding a node grows the mask, so
+// masks are filled from the full set down, before the entries they read.
+// Each path of k nodes is counted once per edge, so the total is halved.
+Gint_type ComputeMCMCAlpha(TINY_GRAPH *g, int k)
+{
+    size_t full = ((size_t)1 << k) - 1, mask;
+    Gint_type (*dp)[MAX_K][MAX_K]; // dp[mask][u][v], both orders of the ends
+    char adj[MAX_K][MAX_K];
+    Gint_type total = 0;
+    int u, v, x;
+
+    if (k > MAX_K) // dp and adj are sized by MAX_K
+	Fatal("ComputeMCMCAlpha: k=%d is more than MAX_K=%d\n", k, MAX_K);
+
+    dp = Malloc((full + 1) * sizeof(*dp));
+    for (u = 0; u < k; u++)
+	for (v = 0; v < k; v++)
+	    adj[u][v] = TinyGraphAreConnected(g, u, v) != 0; // it returns a bit mask
+
+    for (mask = full; mask > 0; mask--) {
+	for (u = 0; u < k; u++) {
+	    if (!(mask & ((size_t)1 << u))) continue;
+	    for (v = u + 1; v < k; v++) {
+		if (!(mask & ((size_t)1 << v)) || !adj[u][v]) continue;
+		Gint_type paths = (mask == full); // all nodes used: one way to stop
+		for (x = 0; x < k; x++) {
+		    if (mask & ((size_t)1 << x)) continue;
+		    if (adj[u][x]) paths += dp[mask | ((size_t)1 << x)][u][x];
+		    if (adj[v][x]) paths += dp[mask | ((size_t)1 << x)][x][v];
+		}
+		dp[mask][u][v] = dp[mask][v][u] = paths;
+	    }
+	}
+    }
+
+    for (u = 0; u < k; u++)
+	for (v = u + 1; v < k; v++)
+	    if (adj[u][v])
+		total += dp[((size_t)1 << u) | ((size_t)1 << v)][u][v]; // sum over starting edges
+    Free(dp);
+    return total / 2;
+}
+
 /*
 ** Decode an integer into a TinyGraph.
 ** Respects G->directed (directed vs. undirected) and SELF_LOOPS for self-loop handling.

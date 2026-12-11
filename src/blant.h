@@ -110,6 +110,8 @@ void Int2TinyGraph(TINY_GRAPH* G, Gint_type Gint);
 Gint_type TinyGraph2Int(TINY_GRAPH *g, int numNodes);
 // Count NBE or EBE expansion paths for one undirected graphlet.
 Gint_type ComputeExpansionAlpha(TINY_GRAPH *g, int k, Boolean edgeBased);
+// Count MCMC path alphas for one undirected graphlet.
+Gint_type ComputeMCMCAlpha(TINY_GRAPH *g, int k);
 #if !DYNAMIC_CANON_MAP
 Gordinal_type * mapCanonMap(char* BUF, Gordinal_type *K, int k, Boolean directed);
 SET *canonListPopulate(char *BUF, Gint_type *canon_list, int k, char *canon_num_edges, Boolean directed); // returns a SET containing list of connected ordinals

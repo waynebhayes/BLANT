@@ -541,7 +541,6 @@ void initialize(GRAPH *G, int k, unsigned long numSamples) {
 // sampling Global variable _numSamples needed for the algorithm to reseed
 // halfway through Concentrations are initialized to 0
 void initializeMCMC(GRAPH *G, int k, unsigned long numSamples) {
-  #if !DYNAMIC_CANON_MAP
   _MCMC_L = k - mcmc_d + 1;
   // Count the number of valid edges to start from
   int i, validEdgeCount = 0;
@@ -557,9 +556,10 @@ void initializeMCMC(GRAPH *G, int k, unsigned long numSamples) {
 
   _numSamples = numSamples;
   if (!_window) {
+    #if !DYNAMIC_CANON_MAP // a dynamic build has no alpha_list file to load
     initialize(G, k, numSamples);
+    #endif
   }
-  #endif
 }
 
 // Convert the graphlet frequencies to concentrations
@@ -2665,12 +2665,8 @@ int main(int argc, char *argv[]) {
   if (!numSamples)
     Fatal("DYNAMIC_CANON_MAP requires -n (number of samples): the -[Pp] "
           "precision loop is not available in this build");
-  // MCMC needs per-graphlet overcount weights indexed by canonical ordinal
-  // (_alphaList) and the canon-map-dependent chain initialization, neither of
-  // which exists in a dynamic canonical map build.
-  if (_sampleMethod == SAMPLE_MCMC)
-    Fatal("MCMC sampling is not supported with DYNAMIC_CANON_MAP; use the "
-          "default edge-based expansion (EBE)");
+  // MCMC now computes its overcount weight per sample (multiplier/alpha), so
+  // it does not need the alpha_list file that a dynamic build does not have.
   #endif
   if (!_quiet && !(_outputMode & predict_merge))
     Note("Sampling method is %s", SampleMethodStr());
