@@ -307,7 +307,7 @@ for edgeDensity in "${EDs[@]}"; do
 		}
 	    }
 	    # ---- CORE: Clique Optimization with Region Exploration ----
-	    # Adapted from: Pieter Hoogervorst, "CORE Algorithm", winner of FlyWire Max Quasi-Cliques Challenge (Princeton, 2025). 
+	    # Adapted from: Pieter Hoogervorst, "CORE Algorithm", winner of FlyWire Max Quasi-Cliques Challenge (Princeton, 2025).
 	    # 	https://www.pieterhv.nl/project_max_clique.html
 	    # CORE: per-degree stacks of members and outside nodes find the best outside node and worst member without scanning.
 	    function CorePushOut(w,d) { outStk[d][++outTop[d]]=w; if(d>maxOut) maxOut=d; }
@@ -423,6 +423,7 @@ for edgeDensity in "${EDs[@]}"; do
 		# undo refinement if it pushed the edge-weight mean below the -emt threshold.
 		if(wOK && wgtEdgeCount < '$minEdgeMean'*edgeCount) CoreRestore(pre);
 	    }
+		# -------- end of CORE --------
 	    END{n=length(degree); # number of nodes in the input network
 		if('$edgeDensity'==1) density_leeway=1;
 		else density_leeway = '$DENSITY_LEEWAY';
