@@ -46,6 +46,94 @@ Gint_type TinyGraph2Int(TINY_GRAPH *g, int k)
     return Gint;
 }
 
+// Count NBE or EBE expansion paths with subset DP. EBE weights an addition
+// by the number of edges from the added node to the current set.
+Gint_type ComputeExpansionAlpha(TINY_GRAPH *g, int k, Boolean edgeBased)
+{
+    size_t numSubsets = (size_t)1 << k;
+    Gint_type *dp = Calloc(numSubsets, sizeof(*dp)); // dp[mask] counts ways to finish from the selected node set.
+    TSET adjacent[k];
+    int i, j;
+
+    for (i = 0; i < k; i++) {
+        adjacent[i] = TSET_NULLSET;
+        for (j = 0; j < k; j++)
+            if (TinyGraphAreConnected(g, i, j)) TSetAdd(adjacent[i], j);
+    }
+
+    size_t full = numSubsets - 1;
+    dp[full] = 1;
+    for (size_t subset = full; subset-- > 0;) {
+        TSET seen = (TSET)subset, frontier = TSET_NULLSET;
+        for (i = 0; i < k; i++)
+            if (TSetIn(seen, i)) frontier |= adjacent[i];
+        frontier &= (TSET)~seen; // Nodes adjacent to the current set but not yet selected.
+        for (i = 0; i < k; i++) {
+            if (!TSetIn(frontier, i)) continue;
+            size_t next = subset | ((size_t)1 << i);
+            if (edgeBased) // EBE counts each edge from the added node into seen as a choice.
+                dp[subset] +=
+                    TSetCardinality(TSetIntersect(adjacent[i], seen)) *
+                    dp[next];
+            else
+                dp[subset] += dp[next];
+        }
+    }
+
+    Gint_type total = 0;
+    for (i = 0; i < k; i++)
+        for (j = i + 1; j < k; j++)
+            if (TSetIn(adjacent[i], j))
+                total += dp[((size_t)1 << i) | ((size_t)1 << j)]; // Sum over all starting edges.
+    Free(dp);
+    return total;
+}
+
+// Count MCMC path alphas with subset DP. A path adds one node next to an end
+// of its last edge, so the number of ways to finish depends only on the node
+// set (mask) and on the pair of ends (u,v). Adding a node grows the mask, so
+// masks are filled from the full set down, before the entries they read.
+// Each path of k nodes is counted once per edge, so the total is halved.
+Gint_type ComputeMCMCAlpha(TINY_GRAPH *g, int k)
+{
+    size_t full = ((size_t)1 << k) - 1, mask;
+    Gint_type (*dp)[MAX_K][MAX_K]; // dp[mask][u][v], both orders of the ends
+    char adj[MAX_K][MAX_K];
+    Gint_type total = 0;
+    int u, v, x;
+
+    if (k > MAX_K) // dp and adj are sized by MAX_K
+	Fatal("ComputeMCMCAlpha: k=%d is more than MAX_K=%d\n", k, MAX_K);
+
+    dp = Malloc((full + 1) * sizeof(*dp));
+    for (u = 0; u < k; u++)
+	for (v = 0; v < k; v++)
+	    adj[u][v] = TinyGraphAreConnected(g, u, v) != 0; // it returns a bit mask
+
+    for (mask = full; mask > 0; mask--) {
+	for (u = 0; u < k; u++) {
+	    if (!(mask & ((size_t)1 << u))) continue;
+	    for (v = u + 1; v < k; v++) {
+		if (!(mask & ((size_t)1 << v)) || !adj[u][v]) continue;
+		Gint_type paths = (mask == full); // all nodes used: one way to stop
+		for (x = 0; x < k; x++) {
+		    if (mask & ((size_t)1 << x)) continue;
+		    if (adj[u][x]) paths += dp[mask | ((size_t)1 << x)][u][x];
+		    if (adj[v][x]) paths += dp[mask | ((size_t)1 << x)][x][v];
+		}
+		dp[mask][u][v] = dp[mask][v][u] = paths;
+	    }
+	}
+    }
+
+    for (u = 0; u < k; u++)
+	for (v = u + 1; v < k; v++)
+	    if (adj[u][v])
+		total += dp[((size_t)1 << u) | ((size_t)1 << v)][u][v]; // sum over starting edges
+    Free(dp);
+    return total / 2;
+}
+
 /*
 ** Decode an integer into a TinyGraph.
 ** Respects G->directed (directed vs. undirected) and SELF_LOOPS for self-loop handling.

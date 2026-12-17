@@ -966,7 +966,20 @@ double SampleGraphletMCMC(GRAPH *G, SET *V, unsigned *Varray, int k, int whichCC
     // SYNTH: increment row[old], column[new] by 1
     _g_overcount = ocount;
 	#endif
+#if DYNAMIC_CANON_MAP
+    // A dynamic build has no alpha_list file, so compute the MCMC alpha here.
+    // g is the undirected graphlet, as for NBE/EBE in ProcessGraphlet.
+    double dynOcount = 1.0;
+    if (!_rawCounts && !_skipAlphas) {
+	Gint_type alpha = ComputeMCMCAlpha(g, k);
+	if (!alpha) Fatal("zero MCMC alpha for a sampled graphlet");
+	dynOcount = (_MCMC_L == 2 ? 1.0 : multiplier) / (double)alpha;
+    }
+    _g_overcount = dynOcount;
+    return dynOcount;
+#else
     return 1.0;
+#endif
 }
 
 #if SYNTHETIC
@@ -1383,7 +1396,6 @@ double SampleGraphlet(GRAPH *G, SET *V, unsigned Varray[], int k, int cc, Accumu
 	if(_cumulativeProb[cc] > randomComponent)
 	    break;
     //printf("choosing from CC %d\n", cc);
-    // Only NBE/EBE return a weight (their expansion multiplier) in dynamic builds.
     double weight = 1.0;
     switch (_sampleMethod) {
     case SAMPLE_ACCEPT_REJECT:
@@ -1404,7 +1416,7 @@ double SampleGraphlet(GRAPH *G, SET *V, unsigned Varray[], int k, int cc, Accumu
 	break;
     case SAMPLE_MCMC:
         #if DYNAMIC_CANON_MAP
-	SampleGraphletMCMC(G, V, Varray, k, cc, accums);
+	weight = SampleGraphletMCMC(G, V, Varray, k, cc, accums); // multiplier/alpha
 	#else
         if(!_window) {
 	    SampleGraphletMCMC(G, V, Varray, k, cc, accums);
