@@ -28,8 +28,7 @@ OPTIONS (added BEFORE the blant.exe name)
        it as a p-value and set the smallest cluster to whatever size gives the number of edges a p-value less than this;
        default behaviour is to demand a cluster whose number of edges has p-value < 1/(n choose 2)^2 (heuristic).
     -M largest: stop building a community if it reaches this size (default: no limit)
-    -X N: CORE refinement: grow each community, then try up to N region-exploration rounds on it (default 0 = off;
-	1 is usually enough).
+    -X N: CORE refinement: grow each community, then try up to N region-exploration rounds on it (default 1; 0 to disable).
     -sSAMPLE_METHOD: BLANT's sampling method (reasonable choices are MCMC, NBE, EBE, or RES)
     -o OVERLAP: (default 0.5); the maximum allowed fractional overlap between a new cluster and any one previously discovered
 	cluster (though it can overlap by more than this with MULTIPLE previous clusters). If it overlaps more than this with
@@ -87,7 +86,7 @@ SUBFINAL_SORT="-k 2nr -k 5n"
 BLANT_FILES=''
 
 # CORE algorithm parameters
-CORE_ITERS=0  # number of region exploration rounds per community (0 disables)
+CORE_ITERS=1  # number of region exploration rounds per community (0 disables)
 CORE_STALL=5  # stop refining after this many consecutive non-improving rounds
 
 while echo "X$1" | grep '^X-' >/dev/null; do # first argument is an option
@@ -307,7 +306,9 @@ for edgeDensity in "${EDs[@]}"; do
 		    PROCINFO["sorted_in"]=oldOrder;
 		}
 	    }
-	    # ---- CORE (Clique Optimization with Region Exploration, pieterhv.nl/project_max_clique.html) ----
+	    # ---- CORE: Clique Optimization with Region Exploration ----
+	    # Adapted from: Pieter Hoogervorst, "CORE Algorithm", winner of FlyWire Max Quasi-Cliques Challenge (Princeton, 2025). 
+	    # 	https://www.pieterhv.nl/project_max_clique.html
 	    # CORE: per-degree stacks of members and outside nodes find the best outside node and worst member without scanning.
 	    function CorePushOut(w,d) { outStk[d][++outTop[d]]=w; if(d>maxOut) maxOut=d; }
 	    function CorePushIn(v,d)  { inStk[d][++inTop[d]]=v; if(d<minIn) minIn=d; }
