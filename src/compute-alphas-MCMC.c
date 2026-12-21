@@ -9,71 +9,9 @@
 Gint_type *_canonList, *_alphaList;
 char *_canonNumEdges;
 
-Gint_type CountPath(TINY_GRAPH* g, TSET seen, TSET candidates, int k, int u, int v) {
-    seen = TSetUnion(seen, candidates);
-
-    Gint_type outbound_u[k], outbound_v[k], outboundSize_u = 0, outboundSize_v = 0;
-    if (TSetCardinality(seen) == k) return 1;
-
-    //Fill outbound for seen set
-    int i, j;
-
-    for (j = 0; j < k; j++) {
-        if(TSetIn(seen, j)) continue;
-
-        if(TinyGraphAreConnected(g, u, j)) {
-            outbound_u[outboundSize_u++] = j;
-        }
-
-        if(TinyGraphAreConnected(g, v, j)) {
-            outbound_v[outboundSize_v++] = j;
-        }
-    }
-
-
-    Gint_type calculatedValue_u[k], calculatedValue_v[k];
-    for (i = 0; i < k; i++) calculatedValue_u[i] = 0, calculatedValue_v[i] = 0;
-
-    //Recurse through neighbors in outbound
-    Gint_type total = 0;
-
-    for (i = 0; i < outboundSize_u; i++) {
-        if (!calculatedValue_u[outbound_u[i]]) {
-            TSetEmpty(candidates);
-            TSetAdd(candidates, outbound_u[i]);
-            calculatedValue_u[outbound_u[i]] = CountPath(g, seen, candidates, k, u, outbound_u[i]);
-        }
-        total += calculatedValue_u[outbound_u[i]];
-    }
-
-    for(i = 0; i < outboundSize_v; i++) {
-        if (!calculatedValue_v[outbound_v[i]]) {
-            TSetEmpty(candidates);
-            TSetAdd(candidates, outbound_v[i]);
-            calculatedValue_v[outbound_v[i]] = CountPath(g, seen, candidates, k, outbound_v[i], v);
-        }
-        total += calculatedValue_v[outbound_v[i]];
-    }
-    return total;
-}
-
+// MCMC counts one choice for each edge from an end of the current path.
 Gint_type ComputeAlphaNode(TINY_GRAPH* g, int k) {
-    Gint_type total = 0, i, j;
-    TSET seen = 0, candidates;
-    for (i = 0; i < k; i++) {
-        for (j = i+1; j < k; j++) {
-            if (!TinyGraphAreConnected(g, i, j))
-                continue;
-
-            TSetEmpty(candidates);
-            TSetAdd(candidates, i);
-            TSetAdd(candidates, j);
-
-            total += CountPath(g, seen, candidates, k, i, j);
-            TSetEmpty(candidates);
-        }
-    }
-    return total;
+    return ComputeMCMCAlpha(g, k);
 }
 
 SET* _connectedCanonicals;
@@ -112,7 +50,7 @@ int main(int argc, char* argv[]) {
     for (i = start; i <= end; i++) {
 	Int2TinyGraph(g, _canonList[i]);
     if (!SetIn(_connectedCanonicals, i)) _alphaList[i] = 0;
-    else _alphaList[i] = ComputeAlphaNode(g, k)/2;
+    else _alphaList[i] = ComputeAlphaNode(g, k);
     }
 
     printf(GORDINAL_FMT "\n", numCanon);
