@@ -23,48 +23,23 @@
 
 #define VERBOSE 0 // 0 = no noisy outpt, 3 = lots, 1..2 is intermediate
 #define DEBUG 0
-// Which perturbations PerturbPartition uses (merge and split are planned to be removed):
-#define PERTURB_ALL 0 // move, merge and split (the old MOVE_ONLY 0)
+// Which perturbations PerturbPartition uses:
+#define PERTURB_ALL 0 // move, swap, or move a pair of neighbors, which can create or delete a community (see MovePair)
 #define MOVE_ONLY 1 // only move (the old MOVE_ONLY 1)
 #define MOVE_SWAP 2 // move or swap, 50/50
-#define PERTURB_MODE MOVE_SWAP
-#define PRINT_ALL_COMMUNITIES 0 // Prints out all the community info at the end of the program execution
-#define PRINT_ITERS 1 // Prints out iters per second on terminal (Note: Is quite expensive)
+#define PERTURB_MODE MOVE_SWAP // the default; choose another at run time with -m all|move|swap
+static int _perturbMode = PERTURB_MODE;
+static const char *_perturbModeName[] = {"all", "move", "swap"}; // indexed by PERTURB_ALL, MOVE_ONLY, MOVE_SWAP
+#define PRINT_ALL_COMMUNITIES 1  // Prints out all the community info at the end of the program execution
+#define PRINT_ITERS 0  // Prints out iters per second on terminal (Note: Is quite expensive)
 #define PRINT_ALL_SCORES 1 // Prints out the scores of the partition based on all the functions I've implemented
-#define FAST_RAND48 1 // Use the inlined drand48 below instead of libc's (same numbers either way)
-
-#if FAST_RAND48
-// Exact replacements for libc's drand48/lrand48/mrand48/srand48/seed48: the same 48-bit LCG, giving the same numbers
-// bit for bit, so a given seed still gives the same run. Because they're defined here, they replace libc's for the
-// whole program, libwayne's annealer included, so everything still draws from one stream; but calls from this file
-// are inlined (via the #define below) instead of going through libc's generic __drand48_iterate. There are ~5 calls
-// per iteration, so this is a noticeable share of the run time.
-// (lcong48 isn't replaced: nothing here uses non-default LCG parameters.)
-#define RAND48_A 0x5DEECE66DULL
-#define RAND48_C 0xBULL
-#define RAND48_MASK ((1ULL << 48) - 1)
-unsigned long long _rand48State; // not static: libc declares these functions "leaf", so the compiler may assume they
-				 // never touch this file's static data. Starts at 0, like libc's unseeded state.
-static inline unsigned long long Rand48Next(void) { return _rand48State = (RAND48_A * _rand48State + RAND48_C) & RAND48_MASK; }
-static inline double FastDrand48(void) { return Rand48Next() * (1.0 / (1ULL << 48)); } // exact: 48 bits fit in a double
-static inline void FastSrand48(long seedval) { _rand48State = (((unsigned long long)seedval & 0xffffffffULL) << 16) | 0x330E; }
-double drand48(void) { return FastDrand48(); }
-long lrand48(void) { return (long)(Rand48Next() >> 17); }
-long mrand48(void) { return (long)(int)(Rand48Next() >> 16); }
-void srand48(long seedval) { FastSrand48(seedval); }
-unsigned short *seed48(unsigned short seed16v[3]) {
-    static unsigned short old[3];
-    old[0] = _rand48State & 0xffff; old[1] = (_rand48State >> 16) & 0xffff; old[2] = _rand48State >> 32;
-    _rand48State = seed16v[0] | ((unsigned long long)seed16v[1] << 16) | ((unsigned long long)seed16v[2] << 32);
-    return old;
-}
-#define drand48 FastDrand48
-#define srand48 FastSrand48
-#endif
+// Random numbers come from libwayne's Drand48(): the same stream as drand48() (which libwayne also provides, so
+// its annealer shares it), but inlined, which matters with ~5 draws per iteration.
 
 /************************** Community routines *******************/
 
-static unsigned _iterFactor = 400; // will run for _iterFactor * G->numEdges iterations
+static unsigned long _iterFactor = 60000; // will run for _iterFactor * G->numEdges iterations; set with -n
+static double _tolerance = 0; // >0: let libwayne choose the iterations per temperature (SimAnnealSetTolerance); set with -T
 
 double (*pCommunityScore)(PARTITION * P, COMMUNITY * C, int fakeN) = NULL;  
 //static int num_threads; 
@@ -90,17 +65,11 @@ void CommunityFree(COMMUNITY *C) {
     Free(C);
 }
 
+// Prints each node by its name in the input file (G->name), not by its internal index: the graph is read with node
+// names, so internal indices are in order of first appearance in the file and don't match the file's labels.
 void PrintCommunity(COMMUNITY * C){
-    /*char space = '\0';
-    for(int i = 0; i < C->n; ++i) {
-	if(space) putchar(space);
-	printf("%s", C->G->name[C->nodeSet[i]]);
-	space=' ';
-    }
-    printf("\n");*/
-
     for(int i = 0; i < C->n; ++i){
-	printf("%d ", C->nodeSet[i]);
+	printf("%s ", C->G->name[C->nodeSet[i]]);
     }
     printf("\n");
 }
@@ -414,8 +383,11 @@ void PartitionFree(PARTITION *P) {
 // oldDiff and newDiff record the change in scores of the communities if the hypothetical move is done
 // For a swap, oldCom is the community of the first node picked and newCom is the community of the second;
 // each node goes to the other's community, so neither community changes size (and none is ever deleted)
-// _moveOption is 0 = move, 1 = merge, 2 = split, MOVE_OPTION_SWAP = swap (PerturbPartition's "choice" uses the same numbers)
+// _moveOption is 0 = move, MOVE_OPTION_SWAP = swap, MOVE_OPTION_PAIR = a pair of nodes moved to an existing community,
+// MOVE_OPTION_CREATE = a pair of nodes moved into the spare community, creating a new one (the last two: see MovePair)
 #define MOVE_OPTION_SWAP 3
+#define MOVE_OPTION_PAIR 4
+#define MOVE_OPTION_CREATE 5
 #define MAX_SWAP_TRIES 1000 // attempts at finding two nodes in different communities before giving up on a swap
 int _moveOption = -1, _oldCom = -1, _newCom = -1, _moveDel = 0, _oldComN, _newComN, _oldComIn, _oldComOut, _newComIn, _newComOut;
 double _oldScore, _newScore, _oldDiff = 0, _newDiff = 0;
@@ -437,15 +409,21 @@ static void SaveCommunityInfo(COMMUNITY * oldCom, COMMUNITY * newCom){
 }
 
 // Choose one random node from any community, move it to a new community
-static void MoveRandomNode(PARTITION *P){  
-    int u = P->G->n * drand48();
+// With noSingletons, never take a node from a community of 2, which would leave a community of 1; returns 0, having
+// changed nothing, if it can't find a node to move. Without it, it draws the same random numbers as it always has.
+static int MoveRandomNode(PARTITION *P, Boolean noSingletons){
+    int u, tries = 0;
+    do
+	u = P->G->n * Drand48();
+    while(noSingletons && P->C[P->whichCommunity[u]]->n == 2 && ++tries < MAX_SWAP_TRIES);
+    if(noSingletons && P->C[P->whichCommunity[u]]->n == 2) return 0;
     int oldCom = P->whichCommunity[u];
     COMMUNITY * oc = P->C[oldCom]; 
     _oldCom = oldCom;
     int newCom;
-    // Note: MoveRandomNode is not called if there is only 1 community (Split is called instead)
+    // Note: MoveRandomNode is not called if there is only 1 community (MovePair is called instead)
     // This function assumes this and does not check
-    do{newCom = (int)(P->n * drand48());} 
+    do{newCom = (int)(P->n * Drand48());} 
     while(newCom == P->whichCommunity[u]); 
     COMMUNITY * nc = P->C[newCom];
     P->marked[u] = 1;
@@ -465,6 +443,7 @@ static void MoveRandomNode(PARTITION *P){
     printf("o %d, n %d, P->n %d\n", _oldCom, _newCom, P->n);
 #endif
     assert(P->numMoved == 1);
+    return 1;
 }
 
 // Swap counterpart of MoveOneNode: update edgesIn/edgesOut of u's community A and v's community B
@@ -519,8 +498,8 @@ static int SwapRandomNodes(PARTITION *P){
     do{
 	if(tries++ >= MAX_SWAP_TRIES)
 	    return 0;
-	u = P->G->n * drand48();
-	v = P->G->n * drand48();
+	u = P->G->n * Drand48();
+	v = P->G->n * Drand48();
     }
     while(P->whichCommunity[u] == P->whichCommunity[v]);
     COMMUNITY * oc = P->C[P->whichCommunity[u]];
@@ -538,74 +517,72 @@ static int SwapRandomNodes(PARTITION *P){
     return 1;
 }
 
-// Merges C1 and C2 into just C1
-static void MergeCommunities(PARTITION *P, int c1, int c2){   
-    COMMUNITY *C1 = P->C[c1];
-    COMMUNITY *C2 = P->C[c2];
-#if VERBOSE > 1    
-    printf("Mg(%d,%d) |%d,%d| ", c1, c2, C1->n, C2->n);
-#endif 
-    SaveCommunityInfo(C2, C1);
-    for(int i = 0; i < C2->n; i++){
-	int u = C2->nodeSet[i]; 
-	//printf("Marked %d ", u);
-	P->marked[u] = 1;
-	P->toMove[P->numMoved++] = u;
-    }
-    int iters = C2->n;
-    for(int i = 0; i < iters; ++i){
-	MoveOneNode(P, C2->nodeSet[i], c1);
-    }
-    // Automatically takes care of P->n--;
-    //PartitionDelCommunity(P, c2);
-    if(c1 == P->n){
-	// In the case C1 is the last community, to preseve the list of communities
-	// C1 is placed where C2 was previosuly.
-	_newCom = c2;
-    }
-    else{
-	_newCom = c1;    
-    }
-    _oldCom = c2; 
+// The spare community: always allocated and empty, so creating a community costs nothing up front (CommunityAlloc
+// zeroes a G->n-entry nodeSet, which would cost O(G->n) on every proposal). It is in the partition, as its last
+// community P->C[P->n-1], only while a pair move into it is being scored: if the move is accepted it stays there as
+// a real community and a new spare is allocated; if rejected it's taken back out, still empty.
+static COMMUNITY *_spare;
 
-    assert(P->numMoved == _oldComN); 
+// A uniformly random neighbor of u that is in u's community, or -1 if u has none. Two passes (count them, then find
+// the chosen one) so it takes one random number, not one per candidate as reservoir sampling would.
+static int RandomNeighborInCommunity(PARTITION *P, int u){
+    const int c = P->whichCommunity[u], deg = P->G->degree[u], *wc = P->whichCommunity;
+    const unsigned *nbr = P->G->neighbor[u];
+    int count = 0;
+    for(int i = 0; i < deg; i++) count += (nbr[i] != (unsigned)u) & (wc[nbr[i]] == c); // branch-free, as in MoveOneNode
+    if(count == 0) return -1;
+    int pick = count * Drand48();
+    for(int i = 0; i < deg; i++)
+	if(nbr[i] != (unsigned)u && wc[nbr[i]] == c && pick-- == 0) return nbr[i];
+    return -1; // not reached
 }
 
-// Splits P->C[c_id] into a new community that has numNodes random nodes from the old community
-static void SplitCommunity(PARTITION *P, int c_id, int numNodes){
-    COMMUNITY *oldCom = P->C[c_id];
-    assert(numNodes > 0);
-    assert(numNodes < oldCom->n);
+// For -m all: move a random node u together with a random neighbor v from its own community A, either
+//  - into the spare community, creating a new community of 2 (MOVE_OPTION_CREATE), or
+//  - into another random community (MOVE_OPTION_PAIR); if u and v were all of A, A is emptied and deleted on accept.
+// Moving two at a time is what lets communities be created and deleted without ever leaving one with exactly 1
+// member. Costs about deg(u)+deg(v), like a move or a swap, unlike the merge and split this mode used to have.
+// Returns 0, having changed nothing, if that's not allowed for this u: u has no neighbor in A, A has 3 members (it
+// would be left with 1), or A has 2 and the destination is the spare (that would just rename A).
+static int MovePair(PARTITION *P){
+    int u = P->G->n * Drand48();
+    int a = P->whichCommunity[u];
+    COMMUNITY *oc = P->C[a];
+    Boolean create = (P->n == 1 || Drand48() < 0.5);
+    if(oc->n == 3 || (create && oc->n == 2)) return 0;
+    int v = RandomNeighborInCommunity(P, u);
+    // A community of 2 can always move out as a pair, even if they aren't neighbors: it couldn't be deleted otherwise,
+    // since moving out just one of them would leave a community of 1
+    if(v < 0 && oc->n == 2) v = oc->nodeSet[oc->nodeSet[0] == u ? 1 : 0];
+    if(v < 0) return 0;
+
+    int dest;
+    if(create){
+	if(!_spare) _spare = CommunityAlloc(P->G, 0);
+	_spare->id = P->n; // PartitionAddCommunity puts it in slot P->n, but doesn't set its id
+	PartitionAddCommunity(P, _spare);
+	dest = P->n - 1;
+	_moveOption = MOVE_OPTION_CREATE;
+    }
+    else{
+	do dest = (int)(P->n * Drand48()); while(dest == a);
+	_moveOption = MOVE_OPTION_PAIR;
+    }
+    COMMUNITY *nc = P->C[dest];
 #if VERBOSE > 1
-    printf("Sp(%d,|%d|->%d) ", c_id, oldCom->n, numNodes);
+    printf("Pr(%d,%d: %d->%d%s) ", u, v, a, dest, create ? " new" : "");
 #endif
-    COMMUNITY *newCom = CommunityAlloc(P->G, P->n);     
-    _oldComN = oldCom->n; 
-    SaveCommunityInfo(oldCom, newCom);
-    PartitionAddCommunity(P, newCom);
-
-    int u;
-    for(int i = 0; i < numNodes; i++){	
-	do{
-	    int index = (int)(drand48() * oldCom->n);
-	    u = oldCom->nodeSet[index];
-	#if DEBUG
-	    printf("u %d, i %d, located %d\n", u, index, P->whichCommunity[u]);
-	#endif
-	}
-	while(P->marked[u]);
-	P->marked[u] = 1;
-	P->toMove[P->numMoved++] = u;
-    } 
-
-    for(int i = 0; i < P->numMoved; ++i){
-	MoveOneNode(P, P->toMove[i], P->n - 1);
-    }
-
-    _oldCom = c_id; 
-    _newCom = P->n-1;
-    assert(P->numMoved == numNodes);
-    }
+    P->marked[u] = P->marked[v] = 1;
+    P->toMove[P->numMoved++] = u;
+    P->toMove[P->numMoved++] = v;
+    SaveCommunityInfo(oc, nc);
+    MoveOneNode(P, u, dest);
+    MoveOneNode(P, v, dest);
+    _oldCom = a;
+    _newCom = dest;
+    if(oc->n == 2) _moveDel = 1; // A is emptied: delete it on accept
+    return 1;
+}
 
 double ScorePartition(Boolean global, foint f){
 
@@ -634,7 +611,10 @@ double ScorePartition(Boolean global, foint f){
 		COMMUNITY * old = P->C[_oldCom];
 		double oldBefore = old->score;
 		int testN = _oldComN - sizeChange;
-		double oldScore = pCommunityScore(P, old, testN);
+		// A community this perturbation empties (moving out its last node, or its last pair) is deleted on accept,
+		// so it contributes 0. Don't ask the score function about an empty community: Conductance and
+		// NormalizedCut return 99999 for one (Expansion 9999999), which would make such a move look terrible.
+		double oldScore = testN > 0 ? pCommunityScore(P, old, testN) : 0;
 		_oldDiff = oldScore - oldBefore;
 		P->total += _oldDiff;
 #if VERBOSE > 1
@@ -667,7 +647,7 @@ double PerturbPartition(foint f) {
 
 #if PRINT_ITERS
     {
-    static int iter;
+    static unsigned long iter;
     // clock() is a system call, so only read it on iterations that actually print
     int itersSoFar = P->iters++;
     if(iter++ % 1000==0) {
@@ -717,64 +697,29 @@ double PerturbPartition(foint f) {
     assert(comNums);
 #endif
 
-    #if PERTURB_MODE == MOVE_ONLY
-	int choice = 0;
-    #elif PERTURB_MODE == MOVE_SWAP
-	int choice = (drand48() < 0.5) ? 0 : MOVE_OPTION_SWAP; // move or swap, 50/50
-    #else
-	int choice = drand48() * 3;
-    #endif
-    
-    if(choice == 0 && P->n > 1){
-	// Move one node only
-	MoveRandomNode(P);
-	_moveOption = 0;	
-    }
-    else if(choice == 1 && P->n > 1){
-	// Merge two communities
-	int c1, c2;
-	do{
-	    c1 = (int)(drand48() * P->n);
-	    c2 = (int)(drand48() * P->n);
-	}
-	while(c1 == c2);
-	// Merge smaller community into bigger community
-	if(P->C[c1]->n > P->C[c2]->n)
-	    MergeCommunities(P, c1, c2);
-	else
-	    MergeCommunities(P, c2, c1);
-	_moveOption = 1;
-    }
-    else if(choice == MOVE_OPTION_SWAP && P->n > 1){
-	// Swap two nodes that are in different communities
-	if(SwapRandomNodes(P))
-	    _moveOption = MOVE_OPTION_SWAP;
-	else{
-	    // Couldn't find two such nodes, just move
-	    MoveRandomNode(P);
-	    _moveOption = 0;
+    // move and swap draw exactly the random numbers they did as a compile-time PERTURB_MODE, so seeded runs are unchanged
+    int done = 0;
+    if(_perturbMode == PERTURB_ALL){
+	// move (never leaving a community of 1), swap, or move a pair of neighbors (creating or deleting a community),
+	// one third each; if the one chosen isn't possible right now, try the others
+	int first = Drand48() * 3;
+	for(int k = 0; k < 3 && !done; k++){
+	    int op = (first + k) % 3;
+	    if(op == 0 && P->n > 1 && MoveRandomNode(P, true)) { _moveOption = 0; done = 1; }
+	    else if(op == 1 && P->n > 1 && SwapRandomNodes(P)) { _moveOption = MOVE_OPTION_SWAP; done = 1; }
+	    else if(op == 2) // MovePair sets _moveOption itself
+		for(int tries = 0; !done && tries < MAX_SWAP_TRIES; tries++) done = MovePair(P);
 	}
     }
-    else{ 
-	// Split a community into 2
-	#define MAX_TRIES 20	
-	int c, numNodes, tries = 0;
-	do
-	    c = drand48() * P->n;
-	while(P->C[c]->n == 1 && tries++ < MAX_TRIES);
-
-	if(tries >= MAX_TRIES){
-	    // If after a while, it can't find a community with n > 1,
-	    // just move
-	    MoveRandomNode(P);
-	    _moveOption = 0;
-	}
-	else{
-	    numNodes = (int)(drand48() * (P->C[c]->n / 2)) + 1;	
-	    SplitCommunity(P, c, numNodes);
-	    _moveOption = 2;
-	}
+    else if(P->n > 1){
+	int choice = (_perturbMode == MOVE_ONLY) ? 0 : ((Drand48() < 0.5) ? 0 : MOVE_OPTION_SWAP); // move or swap, 50/50
+	if(choice == MOVE_OPTION_SWAP && SwapRandomNodes(P)) _moveOption = MOVE_OPTION_SWAP;
+	else { MoveRandomNode(P, false); _moveOption = 0; } // a move, or a swap wasn't possible
+	done = 1;
     }
+    else // everything is in one community, so move and swap have nowhere to go: create a new community
+	for(int tries = 0; !done && tries < MAX_SWAP_TRIES; tries++) done = MovePair(P);
+    if(!done) Fatal("PerturbPartition: couldn't find any perturbation to make (does the graph have edges?)");
     double after = ScorePartition(true, f);
 #if VERBOSE > 0    
     printf("Before = %f, After = %f\n", before, after); 
@@ -847,11 +792,14 @@ Boolean MaybeAcceptPerturb(Boolean accept, foint f) {
 	    }
 	}
 
-	// If we merged or moved from a community of size 1, delete it
-	if(_moveDel || _moveOption == 1){
+	// The spare community is now a real one (it already sits in the partition): allocate a new spare next time
+	if(_moveOption == MOVE_OPTION_CREATE)
+	    _spare = NULL;
+	// If we moved everything out of a community (one node, or a pair), delete it
+	if(_moveDel){
 	    PartitionDelCommunity(P, _oldCom);
 	    oldCom = NULL;
-	} 
+	}
 	
     }
     else {
@@ -873,8 +821,11 @@ Boolean MaybeAcceptPerturb(Boolean accept, foint f) {
 #if DEBUG
 	printf("After P->total %g, Score old %g, new %g\n", P->total, oldCom->score, newCom->score);
 #endif
-	if(_moveOption == 2){
-	    PartitionDelCommunity(P, P->n - 1);
+	if(_moveOption == MOVE_OPTION_CREATE){
+	    // Take the spare back out of the partition, unfreed: nobody was added to it, and its counts and score
+	    // were just restored to 0, so it's ready for the next creation
+	    assert(newCom == _spare && newCom->n == 0 && _newCom == P->n - 1 && newCom->score == 0);
+	    P->C[--P->n] = NULL;
 	    newCom = NULL;
 	}
     }
@@ -976,20 +927,20 @@ void SAR(int iters, foint f){
 	    best_id = com->id;
 	}
 #if VERBOSE > 2 
-	printf("\nCom %d FROM GROUND, In %d Out %d\n", i, in, out);
+	Note("\nCom %d FROM GROUND, In %d Out %d\n", i, in, out);
 #endif
 	if(in != com->edgesIn){
 	    fail = 0;
-	    printf("Com %d edgesIn ERROR: ground %d vs stored %d\n", i, in, com->edgesIn);
+	    Note("Com %d edgesIn ERROR: ground %d vs stored %d\n", i, in, com->edgesIn);
 	}
 	if(out != com->edgesOut){
 	    fail = 0;
-	    printf("Com %d edgesOut ERROR: ground %d vs stored %d\n", i, out, com->edgesOut);
+	    Note("Com %d edgesOut ERROR: ground %d vs stored %d\n", i, out, com->edgesOut);
 	}
 #if 1
 	ground = pCommunityScore(P, com, com->n);
 	if(fabs(ground - com->score) > 0.001){
-	    printf("Com %d ERROR: Ground score %g, stored score %g\n", i, ground, com->score);
+	    Note("Com %d ERROR: Ground score %g, stored score %g\n", i, ground, com->score);
 	    fail = 0;
 	}
 	totalStored += com->score;
@@ -1017,34 +968,48 @@ void SAR(int iters, foint f){
 // Assumes the P is already properly allocated
 // Directly modifies P
 void PartitionRead(FILE * fp, PARTITION * P){
-    char line[BUFSIZ];
+    char *line = NULL;
+    size_t cap = 0;
     int numCom = 0;
     SET * overlapCheck = SetAlloc(P->G->n);
     SET * checkAll = SetAlloc(P->G->n);
-    while(fgets(line, sizeof(line), fp)){
-	line[strcspn(line, "\n")] = '\0';	
-		
-	char *token = strtok(line, " ");
-	COMMUNITY * C = CommunityAlloc(P->G, numCom++);
-	
-	while(token != NULL){
-	    int node = atof(token);
-	    if(SetIn(overlapCheck, node)){
-		printf("ERROR: %d node is in an overlapping community\nSorry, haven't implemented that yet\n", node);
-		exit(1);
-	    }
-	    SetAdd(overlapCheck, node);
-	    CommunityAddNode(C, P, node);
-	    token = strtok(NULL, " ");
-	    SetAdd(checkAll, node);
-	}
-	PartitionAddCommunity(P, C);
-    } 
+
+    while(getline(&line, &cap, fp) != -1){
+        line[strcspn(line, "\r\n")] = '\0';
+
+        // skip blank lines so they don't create empty communities
+        if(line[0] == '\0') continue;
+
+        COMMUNITY * C = CommunityAlloc(P->G, numCom++);
+
+        char *saveptr = NULL;
+        for(char *token = strtok_r(line, " \t", &saveptr);
+            token != NULL;
+            token = strtok_r(NULL, " \t", &saveptr)){
+            // Tokens are node names as they appear in the graph file, the same labels PrintCommunity prints and other
+            // tools (eg leidenalg) use. Look up the internal index: it is NOT atoi(token), since internal indices are
+            // assigned in order of first appearance in the graph file.
+            foint info;
+            if(!TreeLookup(P->G->nameDict, (foint)token, &info)){
+                printf("ERROR: node %s is not in the graph\n", token);
+                exit(1);
+            }
+            int node = info.i;
+            if(SetIn(overlapCheck, node)){
+                printf("ERROR: %s node is in an overlapping community\nSorry, haven't implemented that yet\n", token);
+                exit(1);
+            }
+            SetAdd(overlapCheck, node);
+            CommunityAddNode(C, P, node);
+            SetAdd(checkAll, node);
+        }
+        PartitionAddCommunity(P, C);
+    }
     // Extra community to make sure that all nodes are accounted for
     COMMUNITY * Extra = CommunityAlloc(P->G, numCom++);
     for(int i = 0; i < P->G->n; ++i){
 	if(!SetIn(checkAll, i)){
-	    printf("WARNING: Node %d is not in any community. Putting it into catch all\n", i);
+	    printf("WARNING: Node %s is not in any community. Putting it into catch all\n", P->G->name[i]);
 	    CommunityAddNode(Extra, P, i);
 	}
     }
@@ -1092,30 +1057,6 @@ void PrintAllScores(PARTITION * P){
 #define RANDOM_START 0
 #define CHECK_OVERLAP 1
 
-// Same as libwayne's GraphBFS (same nodes, same order, so the BFS start below consumes drand48 identically), except
-// that GraphBFS resets all G->n entries of nodeArray/distArray and allocates a G->n queue on every call, which makes
-// building the initial partition O(G->n * number of communities). Here nodeArray doubles as the FIFO queue and
-// only the entries of distArray this BFS touched are put back to -1, so distArray must be all -1 on entry.
-static int LocalBFS(GRAPH *G, int root, int distance, int *nodeArray, int *distArray)
-{
-    int head = 0, count = 0;
-    distArray[root] = 0;
-    nodeArray[count++] = root;
-    while(head < count) {
-	int v = nodeArray[head++];
-	if(distArray[v] < distance)
-	    for(int j=0; j < G->degree[v]; j++) {
-		int w = G->neighbor[v][j];
-		if(w != v && distArray[w] == -1) {
-		    distArray[w] = distArray[v] + 1;
-		    nodeArray[count++] = w;
-		}
-	    }
-    }
-    for(int i=0; i<count; i++) distArray[nodeArray[i]] = -1;
-    return count;
-}
-
 // If the user does not provide a Partition, create a new one
 static void BuildInitialPartition(PARTITION *P)
 {
@@ -1127,7 +1068,7 @@ static void BuildInitialPartition(PARTITION *P)
     for(i=0; i<numCommunities; i++) PartitionAddCommunity(P, CommunityAlloc(G, i));
 
     for(i=0; i<G->n; i++) {
-	int which = (int)(drand48() * numCommunities);
+	int which = (int)(Drand48() * numCommunities);
 	printf("%d->%d, ", i, which);
 	CommunityAddNode(P->C[which], P, i);
     }
@@ -1139,17 +1080,19 @@ static void BuildInitialPartition(PARTITION *P)
 
     // On the heap: as VLAs these overflow the stack on big graphs
     int *nodeArray = Malloc(sizeof(int) * G->n), *distArray = Malloc(sizeof(int) * G->n), numCom = 0;
-    for(i=0; i<G->n; i++) distArray[i] = -1;
+    for(i=0; i<G->n; i++) distArray[i] = -1; // as GraphBFSLocal requires; it leaves it this way
     while(SetCardinality(nodesUsed) < G->n) {
 	int seed;
-	do { seed = (int)(drand48() * G->n); }
+	do { seed = (int)(Drand48() * G->n); }
 	while(SetIn(nodesUsed, seed));
 	int numAdded=0, distance = 4; // should be far enough
-	int n=LocalBFS(G, seed, distance, nodeArray, distArray); // list of nodes within "distance" of seed
+	// list of nodes within "distance" of seed. GraphBFSLocal gives the same list as GraphBFS, but GraphBFS resets
+	// all G->n entries on every call, which made building the initial partition O(G->n * number of communities)
+	int n=GraphBFSLocal(G, seed, distance, nodeArray, distArray);
 	//printf("BFS(%d[%d])=%d", seed, G->degree[seed], n);
 	assert(n>0 && nodeArray[0]==seed);
 	COMMUNITY *C = CommunityAlloc(G, numCom);
-	for(i=0; i<n; i++) if(!SetIn(nodesUsed,nodeArray[i]) && drand48() > 0.5) {
+	for(i=0; i<n; i++) if(!SetIn(nodesUsed,nodeArray[i]) && Drand48() > 0.5) {
 	    SetAdd(nodesUsed,nodeArray[i]); CommunityAddNode(C, P, nodeArray[i]); ++numAdded;
 	}
 	//printf("%d ", numAdded); fflush(stdout);
@@ -1207,11 +1150,17 @@ static void RunAnneal(PARTITION *P, int dir, int parRead)
 #else
     foint f;
     f.v = P;
+
+    if(_tolerance > 0 && parRead == 0)
+	printf("Tolerance = %g (iterations per temperature chosen adaptively)\n", _tolerance);
+    else
+	printf("Num iters = %lu\n", _iterFactor * G->numEdges);
                                                                                                 // Set num iters here
+    // unsigned long: _iterFactor*numEdges overflows 32 bits on big graphs (eg 60000 * >71582 edges)
     SIM_ANNEAL *sa = SimAnnealAlloc(dir, f, PerturbPartition, ScorePartition, MaybeAcceptPerturb, _iterFactor*G->numEdges, 0,0,SAR);
     if(parRead == 0){
 	// If user didn't provide partition run actual sim anneal
-	if(G->n==2390 && G->numEdges==16127) {
+	if(0 && G->n==2390 && G->numEdges==16127) {
 	    printf("Hmm, this looks like yeast.el/communities.in, using canned schedule\n");
 	    SimAnnealSetSchedule(sa, 3, 8);
 	}
@@ -1223,6 +1172,8 @@ static void RunAnneal(PARTITION *P, int dir, int parRead)
 	// TODO: Test if partition read actually hill climbs
 	SimAnnealSetSchedule(sa, 0, 0);
     }
+    // only when annealing: the hill-climbing schedule above (T=0) has nothing to settle
+    if(_tolerance > 0 && parRead == 0) SimAnnealSetTolerance(sa, _tolerance, 0);
 
     SimAnnealRun(sa); // returns >0 if success, 0 if not done and can continue, <0 if error
     SimAnnealFree(sa);
@@ -1278,8 +1229,8 @@ static void CopyStream(FILE *from, FILE *to)
     fflush(to);
 }
 
-// Simulated annealing is one long chain of dependent moves, and libwayne's annealer keeps global state (drand48,
-// SimAnnealRun's static progress counter), so a single run can't be split across threads. Instead, run numRuns
+// Simulated annealing is one long chain of dependent moves, and every run draws from drand48's one global stream,
+// so a single run can't be split across threads. Instead, run numRuns
 // independent anneals, each in its own forked process with its own seed (seed, seed+1, ...), all from the same
 // starting point: the -p partition if one was given, else each builds its own random BFS start. Each run's
 // stdout/stderr goes to a temp file; when they're all done, the best run's output is replayed as if it were the
@@ -1351,13 +1302,6 @@ int main(int argc, char *argv[])
     //num_threads = sysconf(_SC_NPROCESSORS_ONLN);
     printf("Running with PARANOID_ASSERTS=%d, NDEBUG=%d\n", PARANOID_ASSERTS, NDEBUG);
 
-#if PERTURB_MODE == MOVE_ONLY
-    printf("Using MOVE_ONLY\n");
-#elif PERTURB_MODE == MOVE_SWAP
-    printf("Using MOVE_SWAP\n");
-#else
-    printf("Using All. WARNING: BROKEN\n");
-#endif
     pCommunityScore = HayesScore;
 
     Boolean sparse=maybe, supportNames = true;
@@ -1373,10 +1317,22 @@ int main(int argc, char *argv[])
 
     int opt, parRead = 0, dir = 1, eval = 0, numRuns = 1, seedGiven = 0;
     unsigned seed = 0;
-    while((opt = getopt(argc, argv, "p:s:e:r:t:n:")) != -1){
+    while((opt = getopt(argc, argv, "p:s:e:r:t:n:T:m:")) != -1){
 	switch(opt){
 	    case('n'):
 		_iterFactor = atoi(optarg);
+		break;
+	    case('m'):
+		// -m chooses the perturbations: all (move, swap, or move a pair of neighbors, which can create or delete a
+		// community), move (move only), or swap (move or swap)
+		for(_perturbMode = 0; _perturbMode < 3; _perturbMode++)
+		    if(strcmp(optarg, _perturbModeName[_perturbMode]) == 0) break;
+		if(_perturbMode == 3) Fatal("-m must be all, move or swap, but is \"%s\"", optarg);
+		break;
+	    case('T'):
+		// -T means anneal with a tolerance instead of a fixed number of iterations
+		_tolerance = atof(optarg);
+		if(_tolerance < 0) Fatal("-T tolerance must be >= 0, but is %g", _tolerance);
 		break;
 	    case('p'):
 		// -p means user is giving partition to start from
@@ -1425,6 +1381,7 @@ int main(int argc, char *argv[])
 	pCommunityScore = HayesScore;
 	dir = 1;
     }
+    printf("Using perturbation mode \"%s\" (-m)\n", _perturbModeName[_perturbMode]);
     if(!seedGiven) seed = GetFancySeed(false);
     printf("Random seed %u\n", seed);
 

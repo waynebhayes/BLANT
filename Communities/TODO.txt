@@ -1,0 +1,38 @@
+Check the communities they used as well
+
+
+Make sure that all objective functions are all properly included
+
+
+
+Leidenalg
+    Find the paper
+    Find communities they tested on
+    Compare scores
+    Compare graphs
+
+
+Check overlapping MoV (The modularity function for overlapping oin Pablo's thesis/defense)
+
+
+For each temp increment, run as long as it takes to approach equilibrium, then move to next temp
+Spend most time at most effective times
+
+Refer to SANA (stats package in libwayne) 
+    Confidence interval method -> sim_anneal.c
+    Change interface to allocate sim_anneal, no longer iterations, but for tolerance
+
+Tolerance to "perfect score"
+
+
+
+
+
+
+Email authors to find communities used
+
+
+
+
+
+USE SLURM WITH TMUX
